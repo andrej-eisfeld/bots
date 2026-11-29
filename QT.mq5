@@ -53,6 +53,7 @@ input bool     InpUseLimit705    = false;  // Enable 0.705 limit entry
 input bool     InpUseLimit786    = false;  // Enable 0.786 limit entry
 input bool     InpLimitRequireOB  = false; // Place limits only if an order block formed in the sweep leg
 input bool     InpLimitRequireFVG = false; // Place limits only if an FVG formed in the sweep leg
+input bool     InpAllowConcurrentSetups = false; // Take new setups while positions/limits of earlier setups are active
 
 input group "=== Market Close ==="
 input bool     InpCancelLimitsBeforeClose = false; // Delete pending limits before market close
@@ -490,8 +491,8 @@ bool DailyEMAAllows(bool isBuy)
 //+------------------------------------------------------------------+
 void ExecuteSignal(bool isBuy, double sl, double fibAnchor, double fibRange, int sweepShift)
 {
-   if(HasOpenPosition() || HasPendingOrders())
-      return; // only one setup active at a time
+   if(!InpAllowConcurrentSetups && (HasOpenPosition() || HasPendingOrders()))
+      return;
 
    if(!DailyEMAAllows(isBuy))
    {
