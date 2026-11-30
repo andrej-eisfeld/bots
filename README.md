@@ -9,7 +9,9 @@ MetaTrader 5 Expert Advisors (EAs).
 | [QT.mt5](QT.mt5) | Quarterly Theory CRT | M15 | CRT sweep of the previous 6-hour session high/low |
 | [DailyKeyZones.mq5](DailyKeyZones.mq5) | Daily EMA Zone Engulfing | Any lower TF (zones from D1) | Engulfing candle inside a daily order block / FVG, in the direction of the daily EMA |
 | [TDM.mq5](TDM.mq5) | TD Sequential (XAUUSD) | Any | Entry on a completed TD Sequential buy or sell setup |
+| [TelegramSignal.mq5](TelegramSignal.mq5) | Telegram Signal | Any | Executes BUY / SELL signals posted in a Telegram channel, with control commands |
 | [TT.mq5](TT.mq5) | Turtle Trader | D1 (original rules) | Donchian channel breakout, Turtle System 1 + 2 with N-based sizing |
+| [ValueAreaReversion.mq5](ValueAreaReversion.mq5) | Value Area Reversion | Intraday (M5 – H1) | Engulfing reclaim of the daily volume-profile value area after a breakout with slowing volume |
 
 Folders:
 
@@ -210,6 +212,89 @@ Multiple positions can be open at the same time – every completed setup opens 
 
 ---
 
+## Telegram Signal
+
+[TelegramSignal.mq5](TelegramSignal.mq5) – signal copier that polls a Telegram channel via the Bot API (`getUpdates`) and trades the chart symbol.
+
+**Setup**
+
+1. Create a bot with @BotFather and copy its token.
+2. Add the bot to the channel as an admin (for groups, disable the bot's privacy mode in BotFather).
+3. In MT5: *Tools > Options > Expert Advisors > Allow WebRequest for listed URL* and add `https://api.telegram.org`.
+4. Attach the EA, set `InpBotToken` and `InpChannelId`, enable Algo Trading.
+
+To find the channel id, set `InpChannelId = 0` and `InpLogAllUpdates = true`, post a message and read `chat.id` from the Experts log (channels are large negative numbers, e.g. `-1001234567890`).
+
+The EA cannot be backtested – `WebRequest` is not available in the Strategy Tester.
+
+**Signal format** (case-insensitive)
+
+```
+BUY XAUUSD SL 2335 TP 2360
+SELL SL 2365
+BUY LIMIT  XAUUSD @ 2340 SL 2335 TP 2360
+SELL LIMIT XAUUSD @ 2360 SL 2365 TP 2340
+BUY STOP   XAUUSD @ 2360 SL 2352 TP 2380
+SELL STOP  XAUUSD @ 2340 SL 2348 TP 2320
+```
+
+- Direction: any word from `InpBuyKeywords` / `InpSellKeywords` (default `buy,long` / `sell,short`). Messages containing both a buy and a sell word are ignored. Matching is substring-based.
+- **SL is mandatory.** Signals without `SL <price>` are rejected and the EA replies in the chat.
+- `TP <price>` is optional; only the first TP is used. Without it (or with `InpUseSignalSLTP = false`) the TP is calculated from `InpTPMode`.
+- Pending orders need the direction word directly followed by `LIMIT` / `STOP` and an entry price tagged with `@`, `entry` or `price`. They are Good-Till-Cancelled and are rejected if the entry is on the wrong side of the current price.
+- Separators `:`, `=`, `@` and spaces between a tag and its price are allowed.
+
+**Logic**
+
+1. Every `InpPollSeconds` the EA polls `getUpdates`. Messages queued before the start are skipped unless `InpTradeStartup = true`.
+2. Only messages from `InpChannelId` are processed (`0` = any chat).
+3. Control commands (see below) are handled first; otherwise the message is parsed as a signal.
+4. Only the chart symbol is traded. If `InpSymbolFilter` is set and differs from the chart symbol, all signals are ignored. The symbol in the message is not checked: a signal naming a *different* symbol is still traded on the chart symbol, so use one channel per symbol.
+5. Position handling:
+   - `InpPreventHedging`: close opposite positions and delete opposite pending orders before every entry (market and pending).
+   - `InpCloseOpposite`: close opposite positions before market entries (only used if `InpPreventHedging` is off).
+   - `InpMaxOpenPerSymbol` and `InpMaxSpreadPoints` only apply to market orders.
+6. SL is the signal SL (adjusted to the broker's minimum stop distance). Lot size risks `InpRiskPercent` of balance over the entry → SL distance, or uses `InpFixedLot`; capped by `InpMaxLot`.
+7. The EA replies in the chat with the opened trade / placed order or the failure retcode.
+
+**Control commands** (posted in the channel, the bot replies)
+
+| Command | Action |
+|---|---|
+| `trade status` | Balance, equity, all open positions and pending orders of the account (EA items marked with `*`) |
+| `trade pnl` | Realized P/L of this EA since server midnight (wins / losses, commission, swap, net) |
+| `trade close` | Close all positions of this EA |
+| `trade partials` | Close 50 % of each EA position (skipped if the remainder would be below the minimum lot) |
+| `trade cancel` | Delete all pending orders of this EA |
+| `trade breakeven` (`trade be`) | Move the SL of each EA position to its entry (skipped if price is too close) |
+| `trade help` | List the commands |
+
+Commands act on all symbols with the EA's magic number. Anyone who can post in the channel can trade and control the account – keep the channel private and set `InpChannelId`.
+
+**Inputs**
+
+| Group | Input | Description |
+|---|---|---|
+| Telegram | `InpBotToken` | Bot token from @BotFather |
+| | `InpChannelId` | Chat id of the channel (0 = accept any chat) |
+| | `InpPollSeconds` | Poll interval in seconds |
+| | `InpTradeStartup` | Process messages already queued at startup |
+| | `InpLogAllUpdates` | Log every update (to find the channel id) |
+| Signal parsing | `InpBuyKeywords`, `InpSellKeywords` | Comma separated direction words |
+| | `InpSymbolFilter` | Symbol to trade (empty = chart symbol) |
+| | `InpUseSignalSLTP` | Use the TP from the message (SL is always taken from the message) |
+| Stop loss | `InpSLMode`, `InpSLPoints`, `InpAtrPeriod`, `InpSLAtrMult` | Fallback stop sizing – currently unused because the signal SL is mandatory |
+| Take profit | `InpTPMode` | R:R multiple of the SL distance / fixed points (when the signal has no TP) |
+| | `InpRiskReward`, `InpTPPoints` | R:R multiple / TP distance in points |
+| Money management | `InpUseRiskPercent`, `InpRiskPercent` | Size by % risk of balance |
+| | `InpFixedLot`, `InpMaxLot` | Fixed lot (risk sizing off) and lot cap (0 = broker max) |
+| Trade control | `InpMagic`, `InpSlippagePoints`, `InpTradeComment` | EA identity / execution |
+| | `InpMaxSpreadPoints` | Max spread for market orders (0 = ignore) |
+| | `InpMaxOpenPerSymbol` | Max open positions per direction on the symbol (0 = unlimited) |
+| | `InpCloseOpposite`, `InpPreventHedging` | Opposite position / order handling (see logic) |
+
+---
+
 ## Turtle Trader
 
 [TT.mq5](TT.mq5) – based on the original Turtle rules and the "Turtle Trade Channels Indicator" (TuTCI).
@@ -246,3 +331,38 @@ Multiple positions can be open at the same time – every completed setup opens 
 | Trade Control | `InpMagic`, `InpSlippagePoints`, `InpTradeComment` | EA identity / execution |
 | | `InpMaxSpreadPoints` | Max spread for entries (0 = ignore) |
 | | `InpTradeMonday`, `InpTradeFriday` | Allow new entries on Monday / Friday (server time) |
+
+---
+
+## Value Area Reversion
+
+[ValueAreaReversion.mq5](ValueAreaReversion.mq5) – ported from the "Value Area Reversion Signals" Pine Script indicator ([value_area_reversion.pine](value_area_reversion.pine)).
+
+**Logic** (evaluated once per closed bar of the chart timeframe)
+
+1. A volume profile (`InpRows` rows, tick or real volume) is built from the bars of each session. A session starts daily at `InpAnchorHour` server time. The indicator anchors at 18:00 New York, which is `1` on GMT+2/+3 (US DST) servers.
+2. Value area: starting at the POC, rows are added until `InpValueAreaPct` of the volume is covered (same expansion as the indicator).
+3. **Bullish:** bars close below VAL and the down-volume of a later breakout bar is lower than the one before (slowing). Within `InpMaxReversionBars` a bullish engulfing candle closes back inside the value area with up-volume > down-volume and > the last breakout bar's volume → buy.
+   **Bearish:** mirror image above VAH → sell.
+4. Signals come from the previous session's value area (indicator default), the developing current one, or both.
+5. Market entry on the next bar. SL beyond the breakout extreme (+ buffer) or an ATR distance; TP at the POC, the opposite value area edge or an R multiple. Trades with invalid stops or a R:R below `InpMinRR` are skipped.
+6. Unlike the indicator, bars that open long after the anchor (e.g. Monday before the anchor hour) are added to the next session instead of forming a separate one-hour profile.
+
+**Inputs**
+
+| Group | Input | Description |
+|---|---|---|
+| Profile | `InpAnchorHour` | Session anchor hour (server time) |
+| | `InpRows`, `InpValueAreaPct`, `InpVolumeType` | Profile rows, value area %, tick / real volume |
+| Signals | `InpSignalSource` | Previous / current / both value areas |
+| | `InpMaxReversionBars` | Max bars after the breakout for the reclaim |
+| | `InpTradeLongs`, `InpTradeShorts` | Enable directions |
+| Stop Loss | `InpSLMode` | Beyond breakout extreme / ATR distance |
+| | `InpSLBufferPoints`, `InpATRPeriod`, `InpATRMultiplier` | Buffer and ATR settings |
+| Take Profit | `InpTPMode` | POC / opposite value area edge / R multiple |
+| | `InpRRMultiple`, `InpMinRR` | R multiple (TP_RR) and minimum R:R filter |
+| Trade Management | `InpRiskPercent` | Risk per trade in % of balance |
+| | `InpAllowConcurrentSetups` | Take new setups while a position is open |
+| | `InpUseBreakEven` / `InpBreakEvenAtR` | Move SL to entry after trigger R |
+| | `InpCloseAtNewSession` | Close open positions when the next session starts |
+| EA Identity | `InpMagicNumber`, `InpMaxSlippage` | EA identity / execution |
