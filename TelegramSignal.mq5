@@ -196,6 +196,22 @@ int SymbolIndex(const string sym)
 }
 
 //+------------------------------------------------------------------+
+//| Broker's exact symbol name for `name` (case-insensitive), or ""  |
+//+------------------------------------------------------------------+
+string ResolveSymbol(const string name)
+{
+   if(StringCompare(name, _Symbol, false) == 0)
+      return _Symbol;
+   for(int i = SymbolsTotal(false) - 1; i >= 0; i--)
+   {
+      string s = SymbolName(i, false);
+      if(StringCompare(s, name, false) == 0)
+         return s;
+   }
+   return "";
+}
+
+//+------------------------------------------------------------------+
 //| Read InpSymbols / InpSymbolAliases and select the symbols        |
 //+------------------------------------------------------------------+
 bool LoadSymbols()
@@ -210,14 +226,15 @@ bool LoadSymbols()
       StringTrimRight(s);
       if(StringLen(s) == 0 || SymbolIndex(s) >= 0)
          continue;
-      if(!SymbolSelect(s, true))
+      string exact = ResolveSymbol(s);
+      if(StringLen(exact) == 0 || !SymbolSelect(exact, true))
       {
-         Print("ERROR: symbol ", s, " is not available at this broker.");
+         Print("ERROR: symbol ", s, " is not available at this broker (error ", GetLastError(), ").");
          return false;
       }
       int k = ArraySize(gSymbols);
       ArrayResize(gSymbols, k + 1);
-      gSymbols[k] = s;
+      gSymbols[k] = exact;
    }
    if(ArraySize(gSymbols) == 0)
    {
