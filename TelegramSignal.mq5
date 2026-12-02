@@ -56,6 +56,12 @@
 //|  Set InpChannelId = 0 and InpLogAllUpdates = true, post a message |
 //|  in the channel, then read the "chat.id" printed in the Experts   |
 //|  log (channels are large negative numbers e.g. -1001234567890).   |
+//|                                                                  |
+//|  Backtesting                                                     |
+//|  -----------                                                     |
+//|  In the Strategy Tester the EA replays InpBacktestFile from       |
+//|  Terminal/Common/Files (built by tools/telegram_export_to_tsv.py) |
+//|  instead of polling Telegram. Replies are printed to the journal.|
 //+------------------------------------------------------------------+
 #property copyright "TelegramSignal EA"
 #property link      ""
@@ -89,6 +95,8 @@ input group "=== Signal parsing ==="
 input string InpBuyKeywords    = "buy,long"; // Words that mean BUY (comma separated)
 input string InpSellKeywords   = "sell,short";// Words that mean SELL (comma separated)
 input string InpSymbolFilter   = "";        // Only trade if signal symbol matches (empty = chart symbol)
+input string InpSymbolAliases  = "";        // Other names of the symbol in messages, e.g. GOLD,XAU
+input bool   InpRequireSymbol  = false;     // Ignore signals that do not name the symbol / an alias
 input bool   InpUseSignalSLTP  = true;      // Use SL/TP prices found in the message when present
 
 input group "=== Stop loss ==="
@@ -101,6 +109,10 @@ input group "=== Take profit ==="
 input ENUM_TP_MODE InpTPMode      = TP_RISK_REWARD; // Take-profit mode
 input double       InpRiskReward  = 2.0;            // Risk:Reward         [TP_RISK_REWARD]
 input int          InpTPPoints    = 600;            // TP distance (points)[TP_POINTS]
+
+input group "=== Break-even ==="
+input bool   InpUseBreakEven   = false;  // Move SL to entry automatically
+input double InpBreakEvenAtR   = 1.0;    // ... once profit reaches this multiple of the risk
 
 input group "=== Money management ==="
 input bool   InpUseRiskPercent = true;   // Size by % risk (else fixed lot)
@@ -117,6 +129,11 @@ input bool   InpCloseOpposite  = true;   // Close opposite position before enter
 input bool   InpPreventHedging = true;   // Never allow simultaneous buys & sells on a symbol
 input string InpTradeComment   = "my_trade_manager";
 
+input group "=== Backtest (Strategy Tester only) ==="
+input string InpBacktestFile   = "telegram_signals.tsv"; // Replay file in <Terminal>/Common/Files
+input int    InpBacktestDelaySec = 2;    // Simulated latency after the message time (seconds)
+input int    InpBacktestMaxAgeSec = 600; // Skip messages older than this at the first tick (market closed)
+
 //====================== GLOBALS =======================================
 CTrade   gTrade;
 string   gSym;
@@ -125,6 +142,13 @@ long     gLastUpdateId = 0;     // Telegram getUpdates offset cursor
 datetime gNextPoll     = 0;
 string   gBuyWords[];
 string   gSellWords[];
+string   gSymbolAliases[];
+
+bool     gTester = false;
+datetime gBtTime[];
+string   gBtId[];
+string   gBtText[];
+int      gBtNext = 0;
 
 //+------------------------------------------------------------------+
 //| Split a comma separated list into an upper-cased string array    |
@@ -159,8 +183,11 @@ int OnInit()
    gTrade.SetDeviationInPoints(InpSlippagePoints);
    gTrade.SetTypeFillingBySymbol(gSym);
 
+   gTester = (bool)MQLInfoInteger(MQL_TESTER);
+
    SplitKeywords(InpBuyKeywords, gBuyWords);
    SplitKeywords(InpSellKeywords, gSellWords);
+   SplitKeywords(InpSymbolAliases, gSymbolAliases);
 
    if(ArraySize(gBuyWords) == 0 || ArraySize(gSellWords) == 0)
    {
@@ -168,7 +195,7 @@ int OnInit()
       return INIT_FAILED;
    }
 
-   if(StringLen(InpBotToken) < 10)
+   if(!gTester && StringLen(InpBotToken) < 10)
    {
       Print("ERROR: InpBotToken is not set. Paste your @BotFather token.");
       return INIT_FAILED;
@@ -182,6 +209,15 @@ int OnInit()
          Print("ERROR: failed to create ATR handle.");
          return INIT_FAILED;
       }
+   }
+
+   if(gTester)
+   {
+      if(!LoadBacktestFile())
+         return INIT_FAILED;
+      Print("TelegramSignal EA in tester replay mode. Symbol=", gSym,
+            "  messages=", ArraySize(gBtTime), "  file=", InpBacktestFile);
+      return INIT_SUCCEEDED;
    }
 
    // Skip the messages already sitting in the queue unless told otherwise.
@@ -213,6 +249,143 @@ void OnDeinit(const int reason)
 void OnTimer()
 {
    PollTelegram();
+}
+
+//+------------------------------------------------------------------+
+//| Tick: break-even management; replay messages in the tester       |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   if(gTester)
+      ReplayDueMessages();
+   if(InpUseBreakEven)
+      ManageBreakEven();
+}
+
+//+------------------------------------------------------------------+
+//| Move SL to entry once price has moved InpBreakEvenAtR x risk     |
+//+------------------------------------------------------------------+
+void ManageBreakEven()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != gSym)
+         continue;
+      if(PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         continue;
+
+      bool   isBuy = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY);
+      double open  = PositionGetDouble(POSITION_PRICE_OPEN);
+      double sl    = PositionGetDouble(POSITION_SL);
+      double risk  = isBuy ? open - sl : sl - open;
+      if(sl <= 0.0 || risk <= 0.0)
+         continue;   // no stop, or already at / beyond entry
+
+      double price = isBuy ? SymbolInfoDouble(gSym, SYMBOL_BID) : SymbolInfoDouble(gSym, SYMBOL_ASK);
+      double gain  = isBuy ? price - open : open - price;
+      if(gain < risk * InpBreakEvenAtR)
+         continue;
+
+      double be = NormalizeDouble(open, _Digits);
+      if(gTrade.PositionModify(ticket, be, PositionGetDouble(POSITION_TP)))
+      {
+         string m = "Breakeven set at " + DoubleToString(InpBreakEvenAtR, 1) + "R\n" +
+                    "#" + IntegerToString((long)ticket) + " " + (isBuy ? "BUY " : "SELL ") + gSym +
+                    "  SL -> " + DoubleToString(be, _Digits);
+         Print(m);
+         if(!gTester)
+            TelegramSend(InpChannelId, m);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Undo the escaping of the replay file (\\ -> \, \n -> newline)     |
+//+------------------------------------------------------------------+
+string UnescapeField(const string s)
+{
+   string out = "";
+   int len = StringLen(s);
+   for(int i = 0; i < len; i++)
+   {
+      ushort c = StringGetCharacter(s, i);
+      if(c == '\\' && i + 1 < len)
+      {
+         ushort n = StringGetCharacter(s, ++i);
+         out += (n == 'n') ? "\n" : ShortToString(n);
+         continue;
+      }
+      out += ShortToString(c);
+   }
+   return out;
+}
+
+//+------------------------------------------------------------------+
+//| Load the replay file: <server time> TAB <message id> TAB <text>  |
+//| Lines must be sorted by time (tools/telegram_export_to_tsv.py).  |
+//+------------------------------------------------------------------+
+bool LoadBacktestFile()
+{
+   int h = FileOpen(InpBacktestFile, FILE_READ | FILE_TXT | FILE_ANSI | FILE_COMMON, 0, CP_UTF8);
+   if(h == INVALID_HANDLE)
+   {
+      Print("ERROR: cannot open ", InpBacktestFile, " in Terminal/Common/Files (error ",
+            GetLastError(), ").");
+      return false;
+   }
+
+   int n = 0;
+   while(!FileIsEnding(h))
+   {
+      string line = FileReadString(h);
+      string cols[];
+      if(StringSplit(line, '\t', cols) < 3)
+         continue;
+      datetime t = StringToTime(cols[0]);
+      if(t <= 0)
+         continue;   // header or malformed line
+      ArrayResize(gBtTime, n + 1, 1024);
+      ArrayResize(gBtId,   n + 1, 1024);
+      ArrayResize(gBtText, n + 1, 1024);
+      gBtTime[n] = t;
+      gBtId[n]   = cols[1];
+      gBtText[n] = UnescapeField(cols[2]);
+      n++;
+   }
+   FileClose(h);
+
+   if(n == 0)
+   {
+      Print("ERROR: no messages found in ", InpBacktestFile);
+      return false;
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Feed every message whose (time + latency) has been reached       |
+//+------------------------------------------------------------------+
+void ReplayDueMessages()
+{
+   datetime now = TimeCurrent();
+   int total = ArraySize(gBtTime);
+   while(gBtNext < total && gBtTime[gBtNext] + InpBacktestDelaySec <= now)
+   {
+      int i = gBtNext++;
+      if(InpBacktestMaxAgeSec > 0 && now - gBtTime[i] > InpBacktestMaxAgeSec)
+      {
+         if(InpLogAllUpdates)
+            Print("Replay: msg ", gBtId[i], " from ", TimeToString(gBtTime[i], TIME_DATE | TIME_SECONDS),
+                  " too old at ", TimeToString(now, TIME_DATE | TIME_SECONDS), " -> skipped.");
+         continue;
+      }
+      if(InpLogAllUpdates)
+         Print("Replay: msg ", gBtId[i], " @ ", TimeToString(gBtTime[i], TIME_DATE | TIME_SECONDS));
+      HandleSignalText(gBtText[i], InpChannelId);
+   }
 }
 
 //+------------------------------------------------------------------+
@@ -278,6 +451,11 @@ string UrlEncode(const string s)
 //+------------------------------------------------------------------+
 bool TelegramSend(long chatId, const string text)
 {
+   if(gTester)
+   {
+      Print("[reply] ", text);
+      return true;
+   }
    if(chatId == 0)
       chatId = InpChannelId;
    if(chatId == 0)
@@ -530,6 +708,9 @@ string ParseSymbol(const string upperText)
    StringToUpper(wantU);
    if(StringFind(upperText, wantU) >= 0)
       return want;
+   for(int i = 0; i < ArraySize(gSymbolAliases); i++)
+      if(StringFind(upperText, gSymbolAliases[i]) >= 0)
+         return want;
    return "";
 }
 
@@ -980,6 +1161,12 @@ void HandleSignalText(const string rawText, long chatId)
    // Symbol filtering ---------------------------------------------------
    string msgSym = ParseSymbol(up);
    string filter = (StringLen(InpSymbolFilter) > 0) ? InpSymbolFilter : gSym;
+   if(InpRequireSymbol && StringLen(msgSym) == 0)
+   {
+      if(InpLogAllUpdates)
+         Print("Signal does not name ", filter, " -> ignored: \"", rawText, "\"");
+      return;
+   }
    if(StringLen(msgSym) > 0)
    {
       string a = msgSym; StringToUpper(a);

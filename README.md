@@ -17,6 +17,7 @@ Folders:
 
 - `sets/` – saved `.set` input files (see [naming of set files](tests/README.md#naming-of-set-files))
 - `tests/` – backtest / optimization reports, test log and the [test procedure](tests/README.md)
+- `tools/` – helper scripts (e.g. Telegram export → tester replay file)
 
 ## Installation
 
@@ -225,7 +226,7 @@ Multiple positions can be open at the same time – every completed setup opens 
 
 To find the channel id, set `InpChannelId = 0` and `InpLogAllUpdates = true`, post a message and read `chat.id` from the Experts log (channels are large negative numbers, e.g. `-1001234567890`).
 
-The EA cannot be backtested – `WebRequest` is not available in the Strategy Tester.
+`WebRequest` is not available in the Strategy Tester. In the tester, the EA reads the messages from a file instead (see [Backtesting a channel](#backtesting-a-channel)).
 
 **Signal format** (case-insensitive)
 
@@ -249,13 +250,14 @@ SELL STOP  XAUUSD @ 2340 SL 2348 TP 2320
 1. Every `InpPollSeconds` the EA polls `getUpdates`. Messages queued before the start are skipped unless `InpTradeStartup = true`.
 2. Only messages from `InpChannelId` are processed (`0` = any chat).
 3. Control commands (see below) are handled first; otherwise the message is parsed as a signal.
-4. Only the chart symbol is traded. If `InpSymbolFilter` is set and differs from the chart symbol, all signals are ignored. The symbol in the message is not checked: a signal naming a *different* symbol is still traded on the chart symbol, so use one channel per symbol.
+4. Only the chart symbol is traded. If `InpSymbolFilter` is set and differs from the chart symbol, all signals are ignored. A message counts as naming the symbol if it contains the symbol or one of `InpSymbolAliases` (e.g. `GOLD,XAU`). With `InpRequireSymbol = false`, a signal for a *different* symbol is still traded on the chart symbol. For channels that post several symbols, set `InpRequireSymbol = true`.
 5. Position handling:
    - `InpPreventHedging`: close opposite positions and delete opposite pending orders before every entry (market and pending).
    - `InpCloseOpposite`: close opposite positions before market entries (only used if `InpPreventHedging` is off).
    - `InpMaxOpenPerSymbol` and `InpMaxSpreadPoints` only apply to market orders.
 6. SL is the signal SL (adjusted to the broker's minimum stop distance). Lot size risks `InpRiskPercent` of balance over the entry → SL distance, or uses `InpFixedLot`; capped by `InpMaxLot`.
 7. The EA replies in the chat with the opened trade / placed order or the failure retcode.
+8. With `InpUseBreakEven`, the SL of each EA position on the chart symbol is moved to the entry once price has moved `InpBreakEvenAtR` × risk in profit. The EA posts a notice in the chat when it does this. This also applies in backtests.
 
 **Control commands** (posted in the channel, the bot replies)
 
@@ -282,16 +284,55 @@ Commands act on all symbols with the EA's magic number. Anyone who can post in t
 | | `InpLogAllUpdates` | Log every update (to find the channel id) |
 | Signal parsing | `InpBuyKeywords`, `InpSellKeywords` | Comma separated direction words |
 | | `InpSymbolFilter` | Symbol to trade (empty = chart symbol) |
+| | `InpSymbolAliases` | Comma separated other names of the symbol in messages (e.g. `GOLD,XAU`) |
+| | `InpRequireSymbol` | Ignore signals that name neither the symbol nor an alias |
 | | `InpUseSignalSLTP` | Use the TP from the message (SL is always taken from the message) |
 | Stop loss | `InpSLMode`, `InpSLPoints`, `InpAtrPeriod`, `InpSLAtrMult` | Fallback stop sizing – currently unused because the signal SL is mandatory |
 | Take profit | `InpTPMode` | R:R multiple of the SL distance / fixed points (when the signal has no TP) |
 | | `InpRiskReward`, `InpTPPoints` | R:R multiple / TP distance in points |
+| Break-even | `InpUseBreakEven` / `InpBreakEvenAtR` | Move SL to entry once profit reaches `InpBreakEvenAtR` × the entry → SL distance (default 1R) |
 | Money management | `InpUseRiskPercent`, `InpRiskPercent` | Size by % risk of balance |
 | | `InpFixedLot`, `InpMaxLot` | Fixed lot (risk sizing off) and lot cap (0 = broker max) |
 | Trade control | `InpMagic`, `InpSlippagePoints`, `InpTradeComment` | EA identity / execution |
 | | `InpMaxSpreadPoints` | Max spread for market orders (0 = ignore) |
 | | `InpMaxOpenPerSymbol` | Max open positions per direction on the symbol (0 = unlimited) |
 | | `InpCloseOpposite`, `InpPreventHedging` | Opposite position / order handling (see logic) |
+| Backtest | `InpBacktestFile` | Replay file in `<Terminal>/Common/Files` |
+| | `InpBacktestDelaySec` | Simulated latency between the message and the order |
+| | `InpBacktestMaxAgeSec` | Skip messages that are older than this when the next tick arrives (e.g. posted while the market was closed); 0 = never skip |
+
+### Backtesting a channel
+
+In the Strategy Tester, the EA does not call Telegram. It replays a file of the channel's signals and processes each one at its original time (+ `InpBacktestDelaySec`), using the same parser and order code as live.
+
+1. **Export the channel:** Telegram Desktop → channel → ⋮ → *Export chat history* → untick media → format **JSON**. This gives `result.json`.
+2. **Convert to broker server time:**
+   ```
+   python3 tools/telegram_export_to_tsv.py result.json telegram_signals.tsv \
+       --server-tz America/New_York --extra-hours 7 --drop-edited
+   ```
+   `--server-tz America/New_York --extra-hours 7` matches the usual GMT+2/+3 brokers (New York close, DST included). Use `--server-tz UTC` for GMT+0 servers. Check the offset against a known signal on the chart. If it is off by one hour, every entry is wrong.
+
+   The script rewrites each signal in the EA's format and drops all other messages. It prints how many were dropped and why (not a signal, no SL, buy and sell in one message, SL on the wrong side, pending order without an entry):
+   ```
+   Sell XAUUSD Now@3651.90 / Sl@3667.37 / Tp-1@3632 / Tp-2@3587   ->  xauusd sell now SL 3668 TP 3632 TP 3587
+   GOLD BUY LIMIT 3600.5 / SL: 3590.4 / TP1: 3620                 ->  xauusd buy limit @ 3600.5 SL 3590 TP 3620
+   ```
+   - The SL is rounded away from the entry to `--sl-step` (default `1`). Rounding is skipped where the step is above 0.1 % of the price, so FX pairs keep their exact SL. Use `--sl-step 0` to turn it off.
+   - Currency pairs (`EURUSD`, `XAUUSD`, …) are recognized automatically, and `GOLD` / `SILVER` map to `XAUUSD` / `XAGUSD`. Add other names with `--alias NAME=SYMBOL` (e.g. `--alias NAS=NAS100`).
+   - The EA only uses the first TP.
+3. Copy `telegram_signals.tsv` to `<Terminal data folder>/../Common/Files/` (*File > Open Data Folder*, then go up one level to `Common/Files`). Only **local** tester agents can read this folder.
+4. Run the tester on the channel's symbol with **Every tick based on real ticks**, the same date range as the file, and `InpRequireSymbol` / `InpSymbolAliases` set to match how the channel names the symbol. `InpBotToken` is not needed.
+5. Check the journal with `InpLogAllUpdates = true` once. Every replayed signal is logged, and you can see which ones were traded, ignored (wrong symbol) or skipped as too old.
+
+Why channel results can look better than they are:
+
+- **Edited messages:** the export only contains the final text. A channel may add the SL afterwards or move the TP after the fact. `--drop-edited` removes these messages (the converter prints how many there were).
+- **Deleted messages:** losing signals that the channel deleted are not in the export. The result is an upper bound.
+- **Follow-ups:** messages like "move SL to BE", "close half" or "TP1 hit" are dropped by the converter. The backtest holds every trade until it reaches the first TP or the SL. `InpUseBreakEven` gives an approximation of a channel's "move SL to BE" follow-ups.
+- **Latency/slippage:** raise `InpBacktestDelaySec` (e.g. 10–30 s) and the tester delay to see how sensitive the channel is to late entries.
+
+Run one channel/symbol per test. To compare channels, keep risk %, delay and the date range identical.
 
 ---
 
