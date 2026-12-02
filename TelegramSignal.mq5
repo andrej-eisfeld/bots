@@ -6,12 +6,12 @@
 //|  -----------                                                     |
 //|  The EA polls a single Telegram channel (via a Telegram Bot API   |
 //|  token + getUpdates) for text messages that contain BUY / SELL    |
-//|  trade signals and executes them on the chart symbol with         |
-//|  configurable risk management.                                    |
+//|  trade signals and executes them on the symbol named in the       |
+//|  message (any of InpSymbols) with configurable risk management.   |
 //|                                                                  |
 //|  Accepted signal formats (case-insensitive, flexible)            |
 //|  ---------------------------------------------------------        |
-//|     BUY                                                           |
+//|     BUY XAUUSD                                                    |
 //|     SELL XAUUSD                                                   |
 //|     BUY EURUSD @ 1.0850 SL 1.0800 TP 1.0950                       |
 //|     LONG  (alias for BUY)   /   SHORT (alias for SELL)            |
@@ -36,9 +36,10 @@
 //|     trade help      - list the available commands                 |
 //|                                                                  |
 //|  - Optional "SL <price>" and "TP <price>" override the risk-based |
-//|    stop / target. Multiple TPs are not supported (first is used). |
-//|  - If no symbol is given the chart symbol is used. If a symbol is |
-//|    given it must match InpSymbolFilter (or be empty) to trade.    |
+//|    stop / target. With several TPs ("TP 2360 TP 2370", "TP1 2360")|
+//|    one position per TP is opened, splitting the risk equally.     |
+//|  - The message must name one of InpSymbols or an alias, other-   |
+//|    wise it is ignored.                                            |
 //|                                                                  |
 //|  IMPORTANT - one-time MT5 setup                                  |
 //|  ------------------------------                                  |
@@ -83,6 +84,13 @@ enum ENUM_TP_MODE
    TP_POINTS      = 1    // Fixed distance in points
 };
 
+enum ENUM_RISK_MODE
+{
+   RISK_FIXED_LOT     = 0,   // Fixed lot
+   RISK_PERCENT       = 1,   // Fixed % of balance
+   RISK_LOSS_ADAPTIVE = 2    // % of balance scaled by losses in recent trades
+};
+
 //====================== INPUTS ========================================
 input group "=== Telegram ==="
 input string InpBotToken       = "";        // Telegram bot token (from @BotFather)
@@ -94,9 +102,8 @@ input bool   InpLogAllUpdates  = false;     // Log every update (use to find cha
 input group "=== Signal parsing ==="
 input string InpBuyKeywords    = "buy,long"; // Words that mean BUY (comma separated)
 input string InpSellKeywords   = "sell,short";// Words that mean SELL (comma separated)
-input string InpSymbolFilter   = "";        // Only trade if signal symbol matches (empty = chart symbol)
-input string InpSymbolAliases  = "";        // Other names of the symbol in messages, e.g. GOLD,XAU
-input bool   InpRequireSymbol  = false;     // Ignore signals that do not name the symbol / an alias
+input string InpSymbols        = "xauusd,eurusd,usdjpy";        // Symbols to trade, comma separated (empty = chart symbol)
+input string InpSymbolAliases  = "gold=xauusd";        // NAME=SYMBOL pairs, e.g. GOLD=XAUUSD,XAU=XAUUSD,EURUSD=EURUSD.m
 input bool   InpUseSignalSLTP  = true;      // Use SL/TP prices found in the message when present
 
 input group "=== Stop loss ==="
@@ -115,8 +122,12 @@ input bool   InpUseBreakEven   = false;  // Move SL to entry automatically
 input double InpBreakEvenAtR   = 1.0;    // ... once profit reaches this multiple of the risk
 
 input group "=== Money management ==="
-input bool   InpUseRiskPercent = true;   // Size by % risk (else fixed lot)
-input double InpRiskPercent    = 1.0;    // Risk per trade (% of balance)
+input ENUM_RISK_MODE InpRiskMode = RISK_PERCENT; // Position sizing mode
+input double InpRiskPercent    = 1.0;    // Risk per trade (% of balance)   [RISK_PERCENT]
+input int    InpLossLookback   = 10;     // Closed trades to look back       [RISK_LOSS_ADAPTIVE]
+input double InpLossRiskMin    = 0.1;    // Risk % with 0 losses             [RISK_LOSS_ADAPTIVE]
+input double InpLossRiskMax    = 0.5;    // Risk % at InpLossRiskMaxAt losses [RISK_LOSS_ADAPTIVE]
+input int    InpLossRiskMaxAt  = 5;      // Losses that reach max risk (capped above) [RISK_LOSS_ADAPTIVE]
 input double InpFixedLot       = 0.10;   // Fixed lot size
 input double InpMaxLot         = 0.0;    // Hard cap on lot (0 = broker max)
 
@@ -136,13 +147,14 @@ input int    InpBacktestMaxAgeSec = 600; // Skip messages older than this at the
 
 //====================== GLOBALS =======================================
 CTrade   gTrade;
-string   gSym;
-int      gAtrHandle   = INVALID_HANDLE;
+string   gSymbols[];
+int      gAtrHandles[];         // parallel to gSymbols
 long     gLastUpdateId = 0;     // Telegram getUpdates offset cursor
 datetime gNextPoll     = 0;
 string   gBuyWords[];
 string   gSellWords[];
-string   gSymbolAliases[];
+string   gAliasNames[];         // upper-cased names found in messages
+string   gAliasSyms[];          // symbol each alias maps to
 
 bool     gTester = false;
 datetime gBtTime[];
@@ -173,25 +185,98 @@ void SplitKeywords(const string csv, string &out[])
 }
 
 //+------------------------------------------------------------------+
+//| Index of a traded symbol in gSymbols (case-insensitive), or -1   |
+//+------------------------------------------------------------------+
+int SymbolIndex(const string sym)
+{
+   for(int i = 0; i < ArraySize(gSymbols); i++)
+      if(StringCompare(gSymbols[i], sym, false) == 0)
+         return i;
+   return -1;
+}
+
+//+------------------------------------------------------------------+
+//| Read InpSymbols / InpSymbolAliases and select the symbols        |
+//+------------------------------------------------------------------+
+bool LoadSymbols()
+{
+   ArrayResize(gSymbols, 0);
+   string parts[];
+   int n = StringSplit(InpSymbols, ',', parts);
+   for(int i = 0; i < n; i++)
+   {
+      string s = parts[i];
+      StringTrimLeft(s);
+      StringTrimRight(s);
+      if(StringLen(s) == 0 || SymbolIndex(s) >= 0)
+         continue;
+      if(!SymbolSelect(s, true))
+      {
+         Print("ERROR: symbol ", s, " is not available at this broker.");
+         return false;
+      }
+      int k = ArraySize(gSymbols);
+      ArrayResize(gSymbols, k + 1);
+      gSymbols[k] = s;
+   }
+   if(ArraySize(gSymbols) == 0)
+   {
+      ArrayResize(gSymbols, 1);
+      gSymbols[0] = _Symbol;
+   }
+
+   string pairs[];
+   SplitKeywords(InpSymbolAliases, pairs);
+   int na = ArraySize(pairs);
+   ArrayResize(gAliasNames, na);
+   ArrayResize(gAliasSyms, na);
+   for(int i = 0; i < na; i++)
+   {
+      int    eq   = StringFind(pairs[i], "=");
+      string name = (eq > 0) ? StringSubstr(pairs[i], 0, eq) : "";
+      string sym  = (eq > 0) ? StringSubstr(pairs[i], eq + 1) : "";
+      StringTrimRight(name);
+      StringTrimLeft(sym);
+      int idx = SymbolIndex(sym);
+      if(StringLen(name) == 0 || idx < 0)
+      {
+         Print("ERROR: alias \"", pairs[i], "\" must be NAME=SYMBOL with SYMBOL listed in InpSymbols.");
+         return false;
+      }
+      gAliasNames[i] = name;
+      gAliasSyms[i]  = gSymbols[idx];
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
 //| Expert initialization                                            |
 //+------------------------------------------------------------------+
 int OnInit()
 {
-   gSym = _Symbol;
-
    gTrade.SetExpertMagicNumber(InpMagic);
    gTrade.SetDeviationInPoints(InpSlippagePoints);
-   gTrade.SetTypeFillingBySymbol(gSym);
 
    gTester = (bool)MQLInfoInteger(MQL_TESTER);
 
    SplitKeywords(InpBuyKeywords, gBuyWords);
    SplitKeywords(InpSellKeywords, gSellWords);
-   SplitKeywords(InpSymbolAliases, gSymbolAliases);
 
    if(ArraySize(gBuyWords) == 0 || ArraySize(gSellWords) == 0)
    {
       Print("ERROR: BUY and SELL keyword lists must not be empty.");
+      return INIT_FAILED;
+   }
+
+   if(!LoadSymbols())
+      return INIT_FAILED;
+   string symList = "";
+   for(int i = 0; i < ArraySize(gSymbols); i++)
+      symList += (i > 0 ? "," : "") + gSymbols[i];
+
+   if(InpRiskMode == RISK_LOSS_ADAPTIVE && (InpLossLookback < 1 || InpLossRiskMaxAt < 1))
+   {
+      Print("ERROR: InpLossLookback and InpLossRiskMaxAt must be >= 1.");
       return INIT_FAILED;
    }
 
@@ -203,11 +288,17 @@ int OnInit()
 
    if(InpSLMode == SL_ATR)
    {
-      gAtrHandle = iATR(gSym, PERIOD_CURRENT, InpAtrPeriod);
-      if(gAtrHandle == INVALID_HANDLE)
+      int ns = ArraySize(gSymbols);
+      ArrayResize(gAtrHandles, ns);
+      ArrayInitialize(gAtrHandles, INVALID_HANDLE);
+      for(int i = 0; i < ns; i++)
       {
-         Print("ERROR: failed to create ATR handle.");
-         return INIT_FAILED;
+         gAtrHandles[i] = iATR(gSymbols[i], PERIOD_CURRENT, InpAtrPeriod);
+         if(gAtrHandles[i] == INVALID_HANDLE)
+         {
+            Print("ERROR: failed to create ATR handle for ", gSymbols[i], ".");
+            return INIT_FAILED;
+         }
       }
    }
 
@@ -215,7 +306,7 @@ int OnInit()
    {
       if(!LoadBacktestFile())
          return INIT_FAILED;
-      Print("TelegramSignal EA in tester replay mode. Symbol=", gSym,
+      Print("TelegramSignal EA in tester replay mode. Symbols=", symList,
             "  messages=", ArraySize(gBtTime), "  file=", InpBacktestFile);
       return INIT_SUCCEEDED;
    }
@@ -227,7 +318,7 @@ int OnInit()
    gNextPoll = 0; // poll immediately on first tick / timer
    EventSetTimer(MathMax(1, InpPollSeconds));
 
-   Print("TelegramSignal EA started. Symbol=", gSym,
+   Print("TelegramSignal EA started. Symbols=", symList,
          "  Channel=", InpChannelId,
          "  (make sure https://api.telegram.org is allowed in WebRequest settings)");
    return INIT_SUCCEEDED;
@@ -239,8 +330,9 @@ int OnInit()
 void OnDeinit(const int reason)
 {
    EventKillTimer();
-   if(gAtrHandle != INVALID_HANDLE)
-      IndicatorRelease(gAtrHandle);
+   for(int i = 0; i < ArraySize(gAtrHandles); i++)
+      if(gAtrHandles[i] != INVALID_HANDLE)
+         IndicatorRelease(gAtrHandles[i]);
 }
 
 //+------------------------------------------------------------------+
@@ -249,6 +341,9 @@ void OnDeinit(const int reason)
 void OnTimer()
 {
    PollTelegram();
+   // OnTick only fires for the chart symbol; the timer covers the others.
+   if(InpUseBreakEven)
+      ManageBreakEven();
 }
 
 //+------------------------------------------------------------------+
@@ -272,7 +367,8 @@ void ManageBreakEven()
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0)
          continue;
-      if(PositionGetString(POSITION_SYMBOL) != gSym)
+      string psym = PositionGetString(POSITION_SYMBOL);
+      if(SymbolIndex(psym) < 0)
          continue;
       if(PositionGetInteger(POSITION_MAGIC) != InpMagic)
          continue;
@@ -284,17 +380,18 @@ void ManageBreakEven()
       if(sl <= 0.0 || risk <= 0.0)
          continue;   // no stop, or already at / beyond entry
 
-      double price = isBuy ? SymbolInfoDouble(gSym, SYMBOL_BID) : SymbolInfoDouble(gSym, SYMBOL_ASK);
+      double price = isBuy ? SymbolInfoDouble(psym, SYMBOL_BID) : SymbolInfoDouble(psym, SYMBOL_ASK);
       double gain  = isBuy ? price - open : open - price;
       if(gain < risk * InpBreakEvenAtR)
          continue;
 
-      double be = NormalizeDouble(open, _Digits);
+      int    dig = (int)SymbolInfoInteger(psym, SYMBOL_DIGITS);
+      double be  = NormalizeDouble(open, dig);
       if(gTrade.PositionModify(ticket, be, PositionGetDouble(POSITION_TP)))
       {
          string m = "Breakeven set at " + DoubleToString(InpBreakEvenAtR, 1) + "R\n" +
-                    "#" + IntegerToString((long)ticket) + " " + (isBuy ? "BUY " : "SELL ") + gSym +
-                    "  SL -> " + DoubleToString(be, _Digits);
+                    "#" + IntegerToString((long)ticket) + " " + (isBuy ? "BUY " : "SELL ") + psym +
+                    "  SL -> " + DoubleToString(be, dig);
          Print(m);
          if(!gTester)
             TelegramSend(InpChannelId, m);
@@ -697,21 +794,110 @@ bool ParseTaggedPrice(const string upperText, const string tag, double &price)
 }
 
 //+------------------------------------------------------------------+
-//| Try to find a trade symbol token inside the message              |
-//| Returns empty string when none is recognised.                    |
+//| Read every take-profit price: "TP 2360 TP 2370", "TP1: 2360" ... |
+//+------------------------------------------------------------------+
+int ParseTakeProfits(const string upperText, double &tps[])
+{
+   ArrayResize(tps, 0);
+   int len = StringLen(upperText);
+   int p   = 0;
+   while((p = StringFind(upperText, "TP", p)) >= 0)
+   {
+      int i = p + 2;
+      bool wordStart = (p == 0);
+      if(!wordStart)
+      {
+         ushort prev = StringGetCharacter(upperText, p - 1);
+         wordStart = !(prev >= 'A' && prev <= 'Z');
+      }
+      p = i;
+      if(!wordStart)
+         continue;
+
+      // skip a single-digit TP index ("TP1 2360", "TP2: 2370")
+      if(i + 1 < len)
+      {
+         ushort d = StringGetCharacter(upperText, i);
+         ushort n = StringGetCharacter(upperText, i + 1);
+         if(d >= '1' && d <= '9' && (n == ' ' || n == ':' || n == '=' || n == '@' || n == '-'))
+            i++;
+      }
+      while(i < len)
+      {
+         ushort c = StringGetCharacter(upperText, i);
+         if(c == ' ' || c == ':' || c == '=' || c == '@' || c == '-')
+            i++;
+         else
+            break;
+      }
+      string num = ReadNumber(upperText, i);
+      double price = StringToDouble(num);
+      if(StringLen(num) > 0 && price > 0.0)
+      {
+         int k = ArraySize(tps);
+         ArrayResize(tps, k + 1);
+         tps[k] = price;
+      }
+   }
+   return ArraySize(tps);
+}
+
+//+------------------------------------------------------------------+
+//| Position of `word` in `text` as a whole word, or -1              |
+//+------------------------------------------------------------------+
+int FindWord(const string text, const string word)
+{
+   int tlen = StringLen(text);
+   int wlen = StringLen(word);
+   int p = 0;
+   while((p = StringFind(text, word, p)) >= 0)
+   {
+      bool okL = (p == 0) || !IsAlnum(StringGetCharacter(text, p - 1));
+      bool okR = (p + wlen >= tlen) || !IsAlnum(StringGetCharacter(text, p + wlen));
+      if(okL && okR)
+         return p;
+      p++;
+   }
+   return -1;
+}
+
+bool IsAlnum(ushort c)
+{
+   return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+
+//+------------------------------------------------------------------+
+//| Keep `sym` if `nameU` appears earlier (or longer at the same     |
+//| position) than the best match so far                             |
+//+------------------------------------------------------------------+
+void MatchSymbolName(const string upperText, const string nameU, const string sym,
+                     string &best, int &bestPos, int &bestLen)
+{
+   int p   = FindWord(upperText, nameU);
+   int len = StringLen(nameU);
+   if(p < 0 || (bestPos >= 0 && (p > bestPos || (p == bestPos && len <= bestLen))))
+      return;
+   best    = sym;
+   bestPos = p;
+   bestLen = len;
+}
+
+//+------------------------------------------------------------------+
+//| Traded symbol named in the message (symbol or alias), or ""      |
 //+------------------------------------------------------------------+
 string ParseSymbol(const string upperText)
 {
-   // Prefer an explicit match against the chart symbol or the filter.
-   string want = (StringLen(InpSymbolFilter) > 0) ? InpSymbolFilter : gSym;
-   string wantU = want;
-   StringToUpper(wantU);
-   if(StringFind(upperText, wantU) >= 0)
-      return want;
-   for(int i = 0; i < ArraySize(gSymbolAliases); i++)
-      if(StringFind(upperText, gSymbolAliases[i]) >= 0)
-         return want;
-   return "";
+   string best = "";
+   int    bestPos = -1, bestLen = 0;
+   for(int i = 0; i < ArraySize(gSymbols); i++)
+   {
+      string u = gSymbols[i];
+      StringToUpper(u);
+      MatchSymbolName(upperText, u, gSymbols[i], best, bestPos, bestLen);
+   }
+   for(int i = 0; i < ArraySize(gAliasNames); i++)
+      MatchSymbolName(upperText, gAliasNames[i], gAliasSyms[i], best, bestPos, bestLen);
+   return best;
 }
 
 //+------------------------------------------------------------------+
@@ -1158,33 +1344,14 @@ void HandleSignalText(const string rawText, long chatId)
       return;
    }
 
-   // Symbol filtering ---------------------------------------------------
-   string msgSym = ParseSymbol(up);
-   string filter = (StringLen(InpSymbolFilter) > 0) ? InpSymbolFilter : gSym;
-   if(InpRequireSymbol && StringLen(msgSym) == 0)
+   // Symbol --------------------------------------------------------------
+   string sym = ParseSymbol(up);
+   if(StringLen(sym) == 0)
    {
-      if(InpLogAllUpdates)
-         Print("Signal does not name ", filter, " -> ignored: \"", rawText, "\"");
+      Print("Signal names none of the traded symbols -> ignored: \"", rawText, "\"");
       return;
    }
-   if(StringLen(msgSym) > 0)
-   {
-      string a = msgSym; StringToUpper(a);
-      string b = filter; StringToUpper(b);
-      if(a != b)
-      {
-         Print("Signal symbol ", msgSym, " != ", filter, " -> ignored.");
-         return;
-      }
-   }
-   // Only trade the chart symbol.
-   string chartU = gSym; StringToUpper(chartU);
-   string filterU = filter; StringToUpper(filterU);
-   if(chartU != filterU)
-   {
-      Print("Chart symbol ", gSym, " does not match filter ", filter, " -> ignored.");
-      return;
-   }
+   int dig = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
 
    int pendingType = DetectPendingType(up);
    double sigEntry = 0.0;
@@ -1192,10 +1359,11 @@ void HandleSignalText(const string rawText, long chatId)
       ParseEntryPrice(up, sigEntry);
 
    // A stop loss is mandatory: always parse it and reject the signal if absent.
-   double sigSL = 0.0, sigTP = 0.0;
+   double sigSL = 0.0;
+   double sigTPs[];
    ParseTaggedPrice(up, "SL", sigSL);
    if(InpUseSignalSLTP)
-      ParseTaggedPrice(up, "TP", sigTP);
+      ParseTakeProfits(up, sigTPs);
 
    if(sigSL <= 0.0)
    {
@@ -1204,25 +1372,30 @@ void HandleSignalText(const string rawText, long chatId)
       return;
    }
 
+   string tpLog = "";
+   for(int k = 0; k < ArraySize(sigTPs); k++)
+      tpLog += "  TP=" + DoubleToString(sigTPs[k], dig);
+
    string kind = PendingTypeLabel(pendingType, isBuy);
-   Print("SIGNAL -> ", kind, " ", gSym,
-         (sigEntry > 0 ? "  @" + DoubleToString(sigEntry, _Digits) : ""),
-         (sigSL > 0 ? "  SL=" + DoubleToString(sigSL, _Digits) : ""),
-         (sigTP > 0 ? "  TP=" + DoubleToString(sigTP, _Digits) : ""),
+   Print("SIGNAL -> ", kind, " ", sym,
+         (sigEntry > 0 ? "  @" + DoubleToString(sigEntry, dig) : ""),
+         (sigSL > 0 ? "  SL=" + DoubleToString(sigSL, dig) : ""),
+         tpLog,
          "  | \"", rawText, "\"");
 
-   ExecuteSignal(isBuy, pendingType, sigEntry, sigSL, sigTP, chatId);
+   ExecuteSignal(sym, isBuy, pendingType, sigEntry, sigSL, sigTPs, chatId);
 }
 
 //+------------------------------------------------------------------+
 //| Current ATR value (last closed bar)                              |
 //+------------------------------------------------------------------+
-double CurrentAtr()
+double CurrentAtr(const string sym)
 {
-   if(gAtrHandle == INVALID_HANDLE)
+   int i = SymbolIndex(sym);
+   if(i < 0 || i >= ArraySize(gAtrHandles) || gAtrHandles[i] == INVALID_HANDLE)
       return 0.0;
    double buf[];
-   if(CopyBuffer(gAtrHandle, 0, 1, 1, buf) != 1)
+   if(CopyBuffer(gAtrHandles[i], 0, 1, 1, buf) != 1)
       return 0.0;
    return buf[0];
 }
@@ -1230,11 +1403,11 @@ double CurrentAtr()
 //+------------------------------------------------------------------+
 //| Normalize a lot size to symbol constraints and the user cap      |
 //+------------------------------------------------------------------+
-double NormalizeLot(double lot)
+double NormalizeLot(const string sym, double lot)
 {
-   double minLot  = SymbolInfoDouble(gSym, SYMBOL_VOLUME_MIN);
-   double maxLot  = SymbolInfoDouble(gSym, SYMBOL_VOLUME_MAX);
-   double stepLot = SymbolInfoDouble(gSym, SYMBOL_VOLUME_STEP);
+   double minLot  = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
+   double maxLot  = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
+   double stepLot = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
 
    if(stepLot <= 0.0)
       stepLot = 0.01;
@@ -1247,33 +1420,105 @@ double NormalizeLot(double lot)
 }
 
 //+------------------------------------------------------------------+
+//| Losing trades among the last `lookback` closed EA positions      |
+//+------------------------------------------------------------------+
+int CountRecentLosses(const string sym, const int lookback, int &trades)
+{
+   trades = 0;
+   if(!HistorySelect(0, TimeCurrent()))
+      return 0;
+
+   long   posIds[];
+   double posNet[];
+   for(int i = HistoryDealsTotal() - 1; i >= 0; i--)
+   {
+      ulong deal = HistoryDealGetTicket(i);
+      if(deal == 0)
+         continue;
+      if(HistoryDealGetString(deal, DEAL_SYMBOL) != sym)
+         continue;
+      if(HistoryDealGetInteger(deal, DEAL_MAGIC) != InpMagic)
+         continue;
+      long entry = HistoryDealGetInteger(deal, DEAL_ENTRY);
+      if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_OUT_BY && entry != DEAL_ENTRY_INOUT)
+         continue;
+
+      long posId = HistoryDealGetInteger(deal, DEAL_POSITION_ID);
+      if(PositionSelectByTicket((ulong)posId))
+         continue;   // partially closed, still open
+
+      double net = HistoryDealGetDouble(deal, DEAL_PROFIT) +
+                   HistoryDealGetDouble(deal, DEAL_SWAP) +
+                   HistoryDealGetDouble(deal, DEAL_COMMISSION);
+
+      int n = ArraySize(posIds), idx = -1;
+      for(int k = 0; k < n; k++)
+         if(posIds[k] == posId) { idx = k; break; }
+
+      if(idx >= 0)
+         posNet[idx] += net;   // older partial close of a collected trade
+      else if(n < lookback)
+      {
+         ArrayResize(posIds, n + 1);
+         ArrayResize(posNet, n + 1);
+         posIds[n] = posId;
+         posNet[n] = net;
+      }
+   }
+
+   trades = ArraySize(posIds);
+   int losses = 0;
+   for(int k = 0; k < trades; k++)
+      if(posNet[k] < 0.0)
+         losses++;
+   return losses;
+}
+
+//+------------------------------------------------------------------+
+//| Risk % for the next trade according to InpRiskMode               |
+//+------------------------------------------------------------------+
+double CurrentRiskPercent(const string sym)
+{
+   if(InpRiskMode != RISK_LOSS_ADAPTIVE)
+      return InpRiskPercent;
+
+   int trades = 0;
+   int losses = CountRecentLosses(sym, InpLossLookback, trades);
+   double f    = (double)MathMin(losses, InpLossRiskMaxAt) / InpLossRiskMaxAt;
+   double risk = InpLossRiskMin + (InpLossRiskMax - InpLossRiskMin) * f;
+   Print("Loss-adaptive risk ", sym, ": ", losses, " losses in last ", trades, " trades -> ",
+         DoubleToString(risk, 2), "%");
+   return risk;
+}
+
+//+------------------------------------------------------------------+
 //| Position size from risk % and stop distance (price units)        |
 //+------------------------------------------------------------------+
-double CalcLot(double slDistancePrice)
+double CalcLot(const string sym, double slDistancePrice)
 {
-   if(!InpUseRiskPercent || slDistancePrice <= 0.0)
-      return NormalizeLot(InpFixedLot);
+   if(InpRiskMode == RISK_FIXED_LOT || slDistancePrice <= 0.0)
+      return NormalizeLot(sym, InpFixedLot);
 
    double balance   = AccountInfoDouble(ACCOUNT_BALANCE);
-   double riskMoney = balance * InpRiskPercent / 100.0;
+   double riskMoney = balance * CurrentRiskPercent(sym) / 100.0;
 
-   double tickValue = SymbolInfoDouble(gSym, SYMBOL_TRADE_TICK_VALUE);
-   double tickSize  = SymbolInfoDouble(gSym, SYMBOL_TRADE_TICK_SIZE);
+   double tickValue = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE);
+   double tickSize  = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE);
    if(tickValue <= 0.0 || tickSize <= 0.0)
-      return NormalizeLot(InpFixedLot);
+      return NormalizeLot(sym, InpFixedLot);
 
    double moneyPerPricePerLot = tickValue / tickSize;
    double lossPerLot = slDistancePrice * moneyPerPricePerLot;
    if(lossPerLot <= 0.0)
-      return NormalizeLot(InpFixedLot);
+      return NormalizeLot(sym, InpFixedLot);
 
-   return NormalizeLot(riskMoney / lossPerLot);
+   return NormalizeLot(sym, riskMoney / lossPerLot);
 }
 
 //+------------------------------------------------------------------+
 //| Count open positions on this symbol for this magic               |
 //+------------------------------------------------------------------+
-int CountOpenPositions(int &buyCount, int &sellCount)
+int CountOpenPositions(const string sym, int &buyCount, int &sellCount)
 {
    buyCount = 0;
    sellCount = 0;
@@ -1283,7 +1528,7 @@ int CountOpenPositions(int &buyCount, int &sellCount)
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0)
          continue;
-      if(PositionGetString(POSITION_SYMBOL) != gSym)
+      if(PositionGetString(POSITION_SYMBOL) != sym)
          continue;
       if(PositionGetInteger(POSITION_MAGIC) != InpMagic)
          continue;
@@ -1299,14 +1544,14 @@ int CountOpenPositions(int &buyCount, int &sellCount)
 //+------------------------------------------------------------------+
 //| Close positions of the opposite direction (this symbol/magic)    |
 //+------------------------------------------------------------------+
-void CloseOpposite(bool wantBuy)
+void CloseOpposite(const string sym, bool wantBuy)
 {
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0)
          continue;
-      if(PositionGetString(POSITION_SYMBOL) != gSym)
+      if(PositionGetString(POSITION_SYMBOL) != sym)
          continue;
       if(PositionGetInteger(POSITION_MAGIC) != InpMagic)
          continue;
@@ -1322,14 +1567,14 @@ void CloseOpposite(bool wantBuy)
 //| Used by the anti-hedge guard so a queued opposite order cannot    |
 //| later fill and create a hedge against the new position.           |
 //+------------------------------------------------------------------+
-void CancelOppositePending(bool wantBuy)
+void CancelOppositePending(const string sym, bool wantBuy)
 {
    for(int i = OrdersTotal() - 1; i >= 0; i--)
    {
       ulong ticket = OrderGetTicket(i);
       if(ticket == 0)
          continue;
-      if(OrderGetString(ORDER_SYMBOL) != gSym)
+      if(OrderGetString(ORDER_SYMBOL) != sym)
          continue;
       if(OrderGetInteger(ORDER_MAGIC) != InpMagic)
          continue;
@@ -1343,10 +1588,10 @@ void CancelOppositePending(bool wantBuy)
 //+------------------------------------------------------------------+
 //| Ensure SL/TP respect the broker minimum stop distance            |
 //+------------------------------------------------------------------+
-double EnforceStops(double price, double level, bool isStopBelow)
+double EnforceStops(const string sym, double price, double level, bool isStopBelow)
 {
-   long stopLevel = SymbolInfoInteger(gSym, SYMBOL_TRADE_STOPS_LEVEL);
-   double minDist = stopLevel * _Point;
+   long stopLevel = SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL);
+   double minDist = stopLevel * SymbolInfoDouble(sym, SYMBOL_POINT);
    if(minDist <= 0.0 || level <= 0.0)
       return level;
 
@@ -1360,7 +1605,7 @@ double EnforceStops(double price, double level, bool isStopBelow)
       if(level - price < minDist)
          level = price + minDist;
    }
-   return NormalizeDouble(level, _Digits);
+   return NormalizeDouble(level, (int)SymbolInfoInteger(sym, SYMBOL_DIGITS));
 }
 
 //+------------------------------------------------------------------+
@@ -1412,10 +1657,11 @@ bool ParseEntryPrice(const string up, double &price)
 //+------------------------------------------------------------------+
 //| Validate a pending entry against the current price + stop level  |
 //+------------------------------------------------------------------+
-bool ValidatePendingEntry(int type, double entry, double ask, double bid)
+bool ValidatePendingEntry(const string sym, int type, double entry, double ask, double bid)
 {
-   long   stopLvl = SymbolInfoInteger(gSym, SYMBOL_TRADE_STOPS_LEVEL);
-   double minDist = stopLvl * _Point;
+   int    dig     = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   long   stopLvl = SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL);
+   double minDist = stopLvl * SymbolInfoDouble(sym, SYMBOL_POINT);
    bool   okDir   = true;
    string why     = "";
 
@@ -1428,28 +1674,31 @@ bool ValidatePendingEntry(int type, double entry, double ask, double bid)
    }
 
    if(!okDir)
-      Print("Pending entry ", DoubleToString(entry, _Digits), " invalid: ", why,
-            " (ask=", DoubleToString(ask, _Digits), " bid=", DoubleToString(bid, _Digits),
-            " minDist=", DoubleToString(minDist, _Digits), ") -> skip.");
+      Print(sym, " pending entry ", DoubleToString(entry, dig), " invalid: ", why,
+            " (ask=", DoubleToString(ask, dig), " bid=", DoubleToString(bid, dig),
+            " minDist=", DoubleToString(minDist, dig), ") -> skip.");
    return okDir;
 }
 
 //+------------------------------------------------------------------+
 //| Build SL/TP and send the order (market or pending)               |
 //+------------------------------------------------------------------+
-void ExecuteSignal(bool isBuy, int pendingType, double sigEntry, double sigSL, double sigTP, long chatId)
+void ExecuteSignal(const string sym, bool isBuy, int pendingType, double sigEntry, double sigSL, const double &sigTPs[], long chatId)
 {
    bool   isPending = (pendingType != -1);
-   double ask = SymbolInfoDouble(gSym, SYMBOL_ASK);
-   double bid = SymbolInfoDouble(gSym, SYMBOL_BID);
+   int    dig   = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   double point = SymbolInfoDouble(sym, SYMBOL_POINT);
+   double ask = SymbolInfoDouble(sym, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(sym, SYMBOL_BID);
+   gTrade.SetTypeFillingBySymbol(sym);
 
    // --- spread gate (market only) -------------------------------------
    if(!isPending && InpMaxSpreadPoints > 0)
    {
-      long spread = SymbolInfoInteger(gSym, SYMBOL_SPREAD);
+      long spread = SymbolInfoInteger(sym, SYMBOL_SPREAD);
       if(spread > InpMaxSpreadPoints)
       {
-         Print("Spread ", spread, " > max ", InpMaxSpreadPoints, " -> skip.");
+         Print(sym, " spread ", spread, " > max ", InpMaxSpreadPoints, " -> skip.");
          return;
       }
    }
@@ -1461,25 +1710,25 @@ void ExecuteSignal(bool isBuy, int pendingType, double sigEntry, double sigSL, d
    // against an existing position and create a hedge.
    if(InpPreventHedging)
    {
-      CloseOpposite(isBuy);
-      CancelOppositePending(isBuy);
+      CloseOpposite(sym, isBuy);
+      CancelOppositePending(sym, isBuy);
    }
 
    // --- position management (market only) -----------------------------
    // Close-opposite and the per-symbol cap act on live positions, so they
    // are only meaningful for immediate market fills.
    int buyCount = 0, sellCount = 0;
-   CountOpenPositions(buyCount, sellCount);
+   CountOpenPositions(sym, buyCount, sellCount);
 
    if(!isPending && InpCloseOpposite && !InpPreventHedging)
-      CloseOpposite(isBuy);
+      CloseOpposite(sym, isBuy);
 
    if(!isPending && InpMaxOpenPerSymbol > 0)
    {
       int sameDir = isBuy ? buyCount : sellCount;
       if(sameDir >= InpMaxOpenPerSymbol)
       {
-         Print("Max open positions (", InpMaxOpenPerSymbol, ") reached -> skip.");
+         Print(sym, " max open positions (", InpMaxOpenPerSymbol, ") reached -> skip.");
          return;
       }
    }
@@ -1493,8 +1742,8 @@ void ExecuteSignal(bool isBuy, int pendingType, double sigEntry, double sigSL, d
          Print("Pending order needs an entry price (e.g. \"@ 1.2345\") -> skip.");
          return;
       }
-      entry = NormalizeDouble(sigEntry, _Digits);
-      if(!ValidatePendingEntry(pendingType, entry, ask, bid))
+      entry = NormalizeDouble(sigEntry, dig);
+      if(!ValidatePendingEntry(sym, pendingType, entry, ask, bid))
          return;
    }
    else
@@ -1511,7 +1760,7 @@ void ExecuteSignal(bool isBuy, int pendingType, double sigEntry, double sigSL, d
    double slDist = 0.0;
    if(InpSLMode == SL_ATR)
    {
-      double atr = CurrentAtr();
+      double atr = CurrentAtr(sym);
       if(atr <= 0.0)
       {
          Print("ATR unavailable -> skip.");
@@ -1521,10 +1770,10 @@ void ExecuteSignal(bool isBuy, int pendingType, double sigEntry, double sigSL, d
    }
    else
    {
-      slDist = InpSLPoints * _Point;
+      slDist = InpSLPoints * point;
    }
 
-   double sl = 0.0, tp = 0.0;
+   double sl = 0.0;
 
    // Prefer explicit prices from the signal when present & sane.
    if(sigSL > 0.0)
@@ -1537,94 +1786,132 @@ void ExecuteSignal(bool isBuy, int pendingType, double sigEntry, double sigSL, d
       sl = isBuy ? (entry - slDist) : (entry + slDist);
    }
 
-   if(sigTP > 0.0)
-   {
-      tp = sigTP;
-   }
-   else if(InpTPMode == TP_RISK_REWARD)
-   {
-      double tpDist = slDist * InpRiskReward;
-      tp = isBuy ? (entry + tpDist) : (entry - tpDist);
-   }
-   else // TP_POINTS
-   {
-      double tpDist = InpTPPoints * _Point;
-      tp = isBuy ? (entry + tpDist) : (entry - tpDist);
-   }
-
    if(slDist <= 0.0)
    {
       Print("Invalid stop distance -> skip.");
       return;
    }
 
-   sl = NormalizeDouble(sl, _Digits);
-   tp = NormalizeDouble(tp, _Digits);
-   sl = EnforceStops(entry, sl, isBuy);          // buy: SL below entry
-   tp = EnforceStops(entry, tp, !isBuy);         // buy: TP above entry
-
-   double lot = CalcLot(MathAbs(entry - sl));
-
-   bool   ok    = false;
-   string label = PendingTypeLabel(pendingType, isBuy);
-
-   if(!isPending)
+   // --- take profits: one leg per valid signal TP ---------------------
+   double tps[];
+   int    nTP = 0;
+   for(int k = 0; k < ArraySize(sigTPs); k++)
    {
-      if(isBuy)
-         ok = gTrade.Buy(lot, gSym, 0.0, sl, tp, InpTradeComment);
-      else
-         ok = gTrade.Sell(lot, gSym, 0.0, sl, tp, InpTradeComment);
-   }
-   else
-   {
-      switch(pendingType)
+      double t = NormalizeDouble(sigTPs[k], dig);
+      if(isBuy ? (t <= entry) : (t >= entry))
       {
-         case ORDER_TYPE_BUY_LIMIT:
-            ok = gTrade.BuyLimit(lot, entry, gSym, sl, tp, ORDER_TIME_GTC, 0, InpTradeComment);
-            break;
-         case ORDER_TYPE_SELL_LIMIT:
-            ok = gTrade.SellLimit(lot, entry, gSym, sl, tp, ORDER_TIME_GTC, 0, InpTradeComment);
-            break;
-         case ORDER_TYPE_BUY_STOP:
-            ok = gTrade.BuyStop(lot, entry, gSym, sl, tp, ORDER_TIME_GTC, 0, InpTradeComment);
-            break;
-         case ORDER_TYPE_SELL_STOP:
-            ok = gTrade.SellStop(lot, entry, gSym, sl, tp, ORDER_TIME_GTC, 0, InpTradeComment);
-            break;
+         Print("TP ", DoubleToString(t, dig), " is on the wrong side of entry ",
+               DoubleToString(entry, dig), " -> dropped.");
+         continue;
+      }
+      ArrayResize(tps, nTP + 1);
+      tps[nTP] = t;
+      nTP++;
+   }
+   if(nTP == 0)
+   {
+      double tpDist = (InpTPMode == TP_RISK_REWARD) ? slDist * InpRiskReward
+                                                    : InpTPPoints * point;
+      ArrayResize(tps, 1);
+      tps[0] = NormalizeDouble(isBuy ? (entry + tpDist) : (entry - tpDist), dig);
+      nTP = 1;
+   }
+
+   sl = NormalizeDouble(sl, dig);
+   sl = EnforceStops(sym, entry, sl, isBuy);          // buy: SL below entry
+   for(int k = 0; k < nTP; k++)
+      tps[k] = EnforceStops(sym, entry, tps[k], !isBuy); // buy: TP above entry
+
+   // Split the total risk equally; drop the last TPs if a leg would fall below the min lot.
+   double totalLot = CalcLot(sym, MathAbs(entry - sl));
+   double minLot   = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
+   if(minLot > 0.0 && nTP > 1)
+   {
+      int maxLegs = (int)MathMax(1.0, MathFloor(totalLot / minLot + 1e-9));
+      if(nTP > maxLegs)
+      {
+         Print("Lot ", DoubleToString(totalLot, 2), " too small for ", nTP,
+               " legs -> using the first ", maxLegs, " TP(s).");
+         nTP = maxLegs;
+      }
+   }
+   double lot = (nTP > 1) ? NormalizeLot(sym, totalLot / nTP) : totalLot;
+
+   string label  = PendingTypeLabel(pendingType, isBuy);
+   int    opened = 0;
+   double fillPrice = entry;
+   string legs   = "";
+
+   for(int k = 0; k < nTP; k++)
+   {
+      double tp    = tps[k];
+      string tpTag = (nTP > 1) ? "TP" + IntegerToString(k + 1) : "TP";
+      bool   ok    = false;
+
+      if(!isPending)
+      {
+         if(isBuy)
+            ok = gTrade.Buy(lot, sym, 0.0, sl, tp, InpTradeComment);
+         else
+            ok = gTrade.Sell(lot, sym, 0.0, sl, tp, InpTradeComment);
+      }
+      else
+      {
+         switch(pendingType)
+         {
+            case ORDER_TYPE_BUY_LIMIT:
+               ok = gTrade.BuyLimit(lot, entry, sym, sl, tp, ORDER_TIME_GTC, 0, InpTradeComment);
+               break;
+            case ORDER_TYPE_SELL_LIMIT:
+               ok = gTrade.SellLimit(lot, entry, sym, sl, tp, ORDER_TIME_GTC, 0, InpTradeComment);
+               break;
+            case ORDER_TYPE_BUY_STOP:
+               ok = gTrade.BuyStop(lot, entry, sym, sl, tp, ORDER_TIME_GTC, 0, InpTradeComment);
+               break;
+            case ORDER_TYPE_SELL_STOP:
+               ok = gTrade.SellStop(lot, entry, sym, sl, tp, ORDER_TIME_GTC, 0, InpTradeComment);
+               break;
+         }
+      }
+
+      legs += "\n" + tpTag + " " + DoubleToString(tp, dig) + "  " + DoubleToString(lot, 2) + " lot";
+      if(ok)
+      {
+         if(opened == 0 && gTrade.ResultPrice() > 0.0)
+            fillPrice = gTrade.ResultPrice();
+         opened++;
+         Print("Order placed: ", label, " ", lot, " ", sym,
+               "  @", DoubleToString(entry, dig),
+               "  SL=", DoubleToString(sl, dig),
+               "  ", tpTag, "=", DoubleToString(tp, dig));
+         if(gTrade.ResultOrder() > 0)
+            legs += "  #" + IntegerToString((long)gTrade.ResultOrder());
+      }
+      else
+      {
+         Print("Order FAILED (", tpTag, "): retcode=", gTrade.ResultRetcode(),
+               " (", gTrade.ResultRetcodeDescription(), ")");
+         legs += "  FAILED retcode " + IntegerToString(gTrade.ResultRetcode()) +
+                 " (" + gTrade.ResultRetcodeDescription() + ")";
       }
    }
 
-   if(ok)
+   // Report the result back to Telegram.
+   string m;
+   if(opened > 0)
    {
-      Print("Order placed: ", label, " ", lot, " ", gSym,
-            "  @", DoubleToString(entry, _Digits),
-            "  SL=", DoubleToString(sl, _Digits),
-            "  TP=", DoubleToString(tp, _Digits));
-
-      // Confirm back to Telegram that the trade was opened.
-      double fillPrice = (gTrade.ResultPrice() > 0.0) ? gTrade.ResultPrice() : entry;
-      string kindWord  = isPending ? "Pending order placed" : "Trade opened";
-      string m = kindWord + "\n";
-      m += label + " " + DoubleToString(lot, 2) + " " + gSym + "\n";
-      m += "Entry " + DoubleToString(fillPrice, _Digits) + "\n";
-      m += "SL " + DoubleToString(sl, _Digits) +
-           "  TP " + DoubleToString(tp, _Digits);
-      if(gTrade.ResultOrder() > 0)
-         m += "\nTicket #" + IntegerToString((long)gTrade.ResultOrder());
-      TelegramSend(chatId, m);
+      m = isPending ? "Pending order placed" : "Trade opened";
+      if(opened < nTP)
+         m += " (" + IntegerToString(opened) + "/" + IntegerToString(nTP) + ")";
    }
    else
-   {
-      Print("Order FAILED: retcode=", gTrade.ResultRetcode(),
-            " (", gTrade.ResultRetcodeDescription(), ")");
-
-      // Report the failure back to Telegram too.
-      string m = "Order FAILED\n";
-      m += label + " " + DoubleToString(lot, 2) + " " + gSym + "\n";
-      m += "retcode " + IntegerToString(gTrade.ResultRetcode()) +
-           " (" + gTrade.ResultRetcodeDescription() + ")";
-      TelegramSend(chatId, m);
-   }
+      m = "Order FAILED";
+   m += "\n" + label + " " + DoubleToString(lot * nTP, 2) + " " + sym + "\n";
+   if(opened > 0)
+      m += "Entry " + DoubleToString(fillPrice, dig) + "\n";
+   m += "SL " + DoubleToString(sl, dig);
+   m += legs;
+   TelegramSend(chatId, m);
 }
 
 //+------------------------------------------------------------------+

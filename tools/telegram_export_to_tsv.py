@@ -63,6 +63,7 @@ def normalize_signal(text, aliases, sl_step):
 
     sl = SL_RE.search(text)
     if not sl:
+        print("No SL found in text:", text)
         return None, "no SL"
     tps = TP_RE.findall(text)
 
