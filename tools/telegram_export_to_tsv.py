@@ -23,10 +23,11 @@ PAIR_RE = re.compile(rf"\b((?:{CURRENCIES})(?:{CURRENCIES}))\b", re.I)
 SIDE_RE = re.compile(r"\b(buy|long|sell|short)\b", re.I)
 KIND_RE = re.compile(r"\b(?:buy|long|sell|short)\s+(?:\w+\s+)?(limit|stop)\b(?!\s*loss)", re.I)
 NUM = r"(\d+(?:\.\d+)?)"
-SL_RE = re.compile(rf"\b(?:sl|stop\s*loss)\s*[:@=\-]?\s*{NUM}", re.I)
+# "Risk" also names the SL; reject "Risk 1%" / "Risk 1:2" by refusing a number followed by % or :.
+SL_RE = re.compile(rf"\b(?:sl|stop\s*loss|risk)\s*[:@=\-]?\s*{NUM}(?![\d.]|\s*[%:])", re.I)
 # Optional TP index ("Tp-1@3632", "TP2: 3587") before the price.
 TP_RE = re.compile(rf"\b(?:tp|take\s*profit)\s*(?:-?\s*\d{{1,2}}\b)?\s*[:@=\-]?\s*{NUM}", re.I)
-TAG_RE = re.compile(r"\b(?:sl|tp|stop\s*loss|take\s*profit)", re.I)
+TAG_RE = re.compile(r"\b(?:sl|tp|stop\s*loss|take\s*profit|risk)", re.I)
 PRICE_RE = re.compile(r"(?<![\w.])\d+(?:\.\d+)?")
 
 

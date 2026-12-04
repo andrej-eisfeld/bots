@@ -105,6 +105,7 @@ input string InpSellKeywords   = "sell,short";// Words that mean SELL (comma sep
 input string InpSymbols        = "xauusd,eurusd,usdjpy";        // Symbols to trade, comma separated (empty = chart symbol)
 input string InpSymbolAliases  = "gold=xauusd";        // NAME=SYMBOL pairs, e.g. GOLD=XAUUSD,XAU=XAUUSD,EURUSD=EURUSD.m
 input bool   InpUseSignalSLTP  = true;      // Use SL/TP prices found in the message when present
+input int    InpDupWindowMin   = 60;        // Ignore an identical signal repeated within N minutes (0 = off)
 
 input group "=== Stop loss ==="
 input ENUM_SL_MODE InpSLMode      = SL_POINTS; // Stop-loss sizing mode
@@ -155,6 +156,8 @@ string   gBuyWords[];
 string   gSellWords[];
 string   gAliasNames[];         // upper-cased names found in messages
 string   gAliasSyms[];          // symbol each alias maps to
+string   gSeenSig[];            // recent signal fingerprints (InpDupWindowMin)
+datetime gSeenTime[];           // parallel to gSeenSig
 
 bool     gTester = false;
 datetime gBtTime[];
@@ -731,6 +734,27 @@ bool ExtractChatId(const string body, int from, long &chatId)
 }
 
 //+------------------------------------------------------------------+
+//| Atomically mark a message as handled; false if already handled.  |
+//| Stored in a terminal global variable, so it survives restarts    |
+//| and is shared by every chart running the EA with the same magic. |
+//+------------------------------------------------------------------+
+bool ClaimMessage(const long chatId, const long msgId)
+{
+   if(msgId <= 0)
+      return true;
+   string gv = "TGSig_" + IntegerToString(InpMagic) + "_" + IntegerToString(chatId);
+   if(!GlobalVariableCheck(gv))
+      GlobalVariableSet(gv, 0);
+   double last = GlobalVariableGet(gv);
+   if(msgId <= (long)last)
+      return false;
+   if(!GlobalVariableSetOnCondition(gv, (double)msgId, last))
+      return false;   // another chart claimed it first
+   GlobalVariablesFlush();
+   return true;
+}
+
+//+------------------------------------------------------------------+
 //| Walk each update, pull the text + chat id, and act on signals    |
 //+------------------------------------------------------------------+
 void ProcessUpdates(const string body)
@@ -756,6 +780,11 @@ void ProcessUpdates(const string body)
       long chatId = 0;
       ExtractChatId(block, 0, chatId);
 
+      long msgId = 0;
+      int mk = StringFind(block, "\"message_id\":");
+      if(mk >= 0)
+         msgId = (long)StringToInteger(ReadNumber(block, mk + 13));
+
       string text = "";
       int te = 0;
       ExtractJsonString(block, "text", 0, text, te);
@@ -764,7 +793,12 @@ void ProcessUpdates(const string body)
       {
          bool fromTarget = (InpChannelId == 0) || (chatId == InpChannelId);
          if(fromTarget)
-            HandleSignalText(text, chatId);
+         {
+            if(ClaimMessage(chatId, msgId))
+               HandleSignalText(text, chatId);
+            else
+               Print("Message ", msgId, " in chat ", chatId, " already handled -> skipped.");
+         }
          else if(InpLogAllUpdates)
             Print("Ignored msg from chat ", chatId, " (target ", InpChannelId, ")");
       }
@@ -1338,6 +1372,37 @@ bool TryHandleCommand(const string up, long chatId)
 }
 
 //+------------------------------------------------------------------+
+//| True if the same fingerprint was seen within InpDupWindowMin;    |
+//| otherwise remember it. Expired entries are pruned.               |
+//+------------------------------------------------------------------+
+bool IsRepeatedSignal(const string fp)
+{
+   if(InpDupWindowMin <= 0)
+      return false;
+   datetime now = TimeCurrent();
+   int  n = ArraySize(gSeenSig), keep = 0;
+   bool found = false;
+   for(int i = 0; i < n; i++)
+   {
+      if(now - gSeenTime[i] > InpDupWindowMin * 60)
+         continue;
+      if(gSeenSig[i] == fp)
+         found = true;
+      gSeenSig[keep]  = gSeenSig[i];
+      gSeenTime[keep] = gSeenTime[i];
+      keep++;
+   }
+   ArrayResize(gSeenSig, keep + (found ? 0 : 1));
+   ArrayResize(gSeenTime, keep + (found ? 0 : 1));
+   if(!found)
+   {
+      gSeenSig[keep]  = fp;
+      gSeenTime[keep] = now;
+   }
+   return found;
+}
+
+//+------------------------------------------------------------------+
 //| Parse one message and, if it is a valid signal, place the trade  |
 //+------------------------------------------------------------------+
 void HandleSignalText(const string rawText, long chatId)
@@ -1394,6 +1459,15 @@ void HandleSignalText(const string rawText, long chatId)
       tpLog += "  TP=" + DoubleToString(sigTPs[k], dig);
 
    string kind = PendingTypeLabel(pendingType, isBuy);
+   string fp   = kind + " " + sym + " @" + DoubleToString(sigEntry, dig) +
+                 " SL=" + DoubleToString(sigSL, dig) + tpLog;
+   if(IsRepeatedSignal(fp))
+   {
+      Print("Duplicate of a signal from the last ", InpDupWindowMin, " min -> ignored: \"", rawText, "\"");
+      TelegramSend(chatId, "Signal ignored: duplicate of a recent signal.");
+      return;
+   }
+
    Print("SIGNAL -> ", kind, " ", sym,
          (sigEntry > 0 ? "  @" + DoubleToString(sigEntry, dig) : ""),
          (sigSL > 0 ? "  SL=" + DoubleToString(sigSL, dig) : ""),
