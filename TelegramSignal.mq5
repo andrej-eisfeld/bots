@@ -1929,6 +1929,7 @@ void ExecuteSignal(const string sym, bool isBuy, int pendingType, double sigEntr
    double lot = (nTP > 1) ? NormalizeLot(sym, totalLot / nTP) : totalLot;
 
    string label  = PendingTypeLabel(pendingType, isBuy);
+   string comment = InpTradeComment + "_" + StringSubstr(EnumToString((ENUM_TIMEFRAMES)_Period), 7);
    int    opened = 0;
    double fillPrice = entry;
    string legs   = "";
@@ -1942,25 +1943,25 @@ void ExecuteSignal(const string sym, bool isBuy, int pendingType, double sigEntr
       if(!isPending)
       {
          if(isBuy)
-            ok = gTrade.Buy(lot, sym, 0.0, sl, tp, InpTradeComment);
+            ok = gTrade.Buy(lot, sym, 0.0, sl, tp, comment);
          else
-            ok = gTrade.Sell(lot, sym, 0.0, sl, tp, InpTradeComment);
+            ok = gTrade.Sell(lot, sym, 0.0, sl, tp, comment);
       }
       else
       {
          switch(pendingType)
          {
             case ORDER_TYPE_BUY_LIMIT:
-               ok = gTrade.BuyLimit(lot, entry, sym, sl, tp, ORDER_TIME_GTC, 0, InpTradeComment);
+               ok = gTrade.BuyLimit(lot, entry, sym, sl, tp, ORDER_TIME_GTC, 0, comment);
                break;
             case ORDER_TYPE_SELL_LIMIT:
-               ok = gTrade.SellLimit(lot, entry, sym, sl, tp, ORDER_TIME_GTC, 0, InpTradeComment);
+               ok = gTrade.SellLimit(lot, entry, sym, sl, tp, ORDER_TIME_GTC, 0, comment);
                break;
             case ORDER_TYPE_BUY_STOP:
-               ok = gTrade.BuyStop(lot, entry, sym, sl, tp, ORDER_TIME_GTC, 0, InpTradeComment);
+               ok = gTrade.BuyStop(lot, entry, sym, sl, tp, ORDER_TIME_GTC, 0, comment);
                break;
             case ORDER_TYPE_SELL_STOP:
-               ok = gTrade.SellStop(lot, entry, sym, sl, tp, ORDER_TIME_GTC, 0, InpTradeComment);
+               ok = gTrade.SellStop(lot, entry, sym, sl, tp, ORDER_TIME_GTC, 0, comment);
                break;
          }
       }

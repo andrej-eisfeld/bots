@@ -26,11 +26,11 @@ The goal is to find parameters that work on data they were **not** optimized on.
 ## 3. Optimize on in-sample
 
 - Optimize only 3–5 parameters with coarse steps. Candidates:
-  - **AsiaRangeBreakout:** `AsiaEndHour`, `CancelHour`, `TP_RR`, `UseEMAFilter`, `UseBreakEven`
+  - **AsiaRangeBreakout:** `AsiaEndHour`, `CancelHour`, `TP_RR`, `UseTrendFilter`, `UseBreakEven`
   - **CRT:** `MaxConfirmBars`, `SlBufferPoints`, entry toggles, `TP_R_*`, `UseBreakEven`
   - **QT:** `InpTakeProfitRR`, `InpSLBufferPoints`, `InpMaxConfirmBars`, session toggles, market vs. limit entries
   - **DailyKeyZones:** `InpZoneMode`, `InpZoneLookback`, `InpSLMode`, `InpRiskReward`, `InpUseVolumeFilter`
-  - **TDM:** `InpUseDailyEMAFilter`, `InpDailyEMAPeriod`, `InpTPAtEntryOnNew`, chart timeframe
+  - **TDM:** `InpUseTrendFilter`, `InpTrendMode`, `InpTrendTF`, `InpTPAtEntryOnNew`, chart timeframe
   - **TT:** `InpEntryS1` / `InpExitS1`, `InpEntryS2` / `InpExitS2`, `InpStopN`, `InpUseS1Filter`, `InpUsePyramiding`
   - **ValueAreaReversion:** `InpSignalSource`, `InpMaxReversionBars`, `InpTPMode`, `InpSLMode` / `InpSLBufferPoints`, `InpMinRR`
 - Never optimize magic number, slippage or risk %.

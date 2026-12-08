@@ -5,6 +5,7 @@ MetaTrader 5 Expert Advisors (EAs).
 | File | EA | Timeframe | Concept |
 |---|---|---|---|
 | [AsiaRangeBreakout.mq5](AsiaRangeBreakout.mq5) | Asia Range Breakout | Any (uses M1 data for the range) | Stop orders at the Asia session high/low |
+| [CCI_Hull.mq5](CCI_Hull.mq5) | TSI CCI Hull | Any | TSI signal slope + Hull-based CCI and Hull MA direction, stop-and-reverse |
 | [CRT.mq5](CRT.mq5) | CRT OTE | M15 / H1 / H4 | Candle Range Theory sweep of the higher-timeframe candle + OTE limit entries |
 | [QT.mt5](QT.mt5) | Quarterly Theory CRT | M15 | CRT sweep of the previous 6-hour session high/low |
 | [DailyKeyZones.mq5](DailyKeyZones.mq5) | Daily EMA Zone Engulfing | Any lower TF (zones from D1) | Engulfing candle inside a daily order block / FVG, in the direction of the daily EMA |
@@ -27,6 +28,8 @@ Folders:
 3. Attach the EA to a chart of the intended timeframe and enable Algo Trading.
 
 Every EA only manages orders and positions with its own magic number on the chart symbol, so several EAs can run in parallel as long as the magic numbers differ.
+
+Every EA writes its trade comment input plus the timeframe it trades on as a suffix into the order comment (e.g. `AsiaBreakout_H1`, `my_crt_strategy_MKT_H4`, `QT CRT Long 618_M15`). MT5 cuts comments after 31 characters, so keep the comment input short.
 
 ---
 
@@ -52,15 +55,58 @@ Every EA only manages orders and positions with its own magic number on the char
 | | `CancelHour` / `CancelMinute` | Delete unfilled stop orders (must be after session end) |
 | Risk | `RiskPercent` | Risk per trade in % of balance |
 | | `TP_RR` | Take profit as multiple of risk |
-| Filters | `UseEMAFilter` / `EMAPeriod` | Longs only if the previous daily close is above the daily EMA, shorts only below |
-| | `OneCancelsOther` | Delete the opposite stop order once one is filled |
+| Filters | `OneCancelsOther` | Delete the opposite stop order once one is filled |
+| Trend Filter | `UseTrendFilter` | Only place the stop order in the trend direction (checked with the last Asia-session close) |
+| | `TrendMode`, `TrendTF`, `EMAPeriod`, `STC*`, `ADX*`, `TSI*` | Same trend filters as [Daily EMA Zone Engulfing](#daily-ema-zone-engulfing) |
 | Break-Even | `UseBreakEven` / `BreakEvenAtR` | Move SL to entry once price moved `BreakEvenAtR` × risk |
 | Market Close | `CloseTradesBeforeClose` / `MinutesBeforeClose` | Close all open trades shortly before the symbol's trade session ends |
 | Trade Settings | `MagicNumber`, `TradeComment` | EA identity |
 
 ---
 
-## CRT OTE
+## TSI CCI Hull
+
+[CCI_Hull.mq5](CCI_Hull.mq5) – ported from the "TSI CCI Hull" Pine Script strategy.
+
+**Logic** (evaluated once per new bar of the chart timeframe)
+
+All indicators are calculated over the last `InpCalcBars` bars of the `InpPrice` source. With the default source (open), the current bar's open is used, as in the script. With any other source, only closed bars are used.
+
+1. **TSI:** double-smoothed momentum (`InpTSILong`, `InpTSIShort`). Its signal line is an EMA of length 5 × `InpTSISignal`.
+2. **Hull CCI:** `n1` = Hull MA of the source over `InpPeriod`. The CCI measures the distance of the source from `n1`. A second Hull MA smooths `n1`.
+3. **Long:** TSI signal line higher than 2 bars ago, smoothed Hull below the source, CCI > 0 and rising, `n1` rising.
+   **Short:** mirror image.
+4. With `InpCloseOnOpposite`, an opposite signal closes open positions (stop-and-reverse like the script).
+5. Entry: market order, only one position at a time. With `InpFreshSignalOnly`, only on the first bar of a signal, so there is no re-entry after a stop-out while the signal persists.
+6. SL at `InpSLATRMult` × ATR (last closed bar), optional TP at `InpTPRR` × risk. Lot size risks `InpRiskPercent` of balance.
+7. Optional break-even (checked every tick) and ATR trailing stop (updated once per bar, only in the trade's favour).
+
+**Inputs**
+
+| Group | Input | Description |
+|---|---|---|
+| TSI | `InpTSILong`, `InpTSIShort` | TSI smoothing lengths |
+| | `InpTSISignal` | Signal length (the EMA uses 5 × this value, as in the script) |
+| Hull CCI | `InpPeriod` | Hull MA / CCI period |
+| | `InpPrice` | Source price (open = evaluated on the new bar) |
+| | `InpCalcBars` | Bars used for the calculation (EMA warm-up) |
+| Entry | `InpTradeLongs`, `InpTradeShorts` | Enable directions |
+| | `InpFreshSignalOnly` | Enter only on the first bar of a signal |
+| | `InpCloseOnOpposite` | Close positions on an opposite signal |
+| | `InpMaxSpreadPoints` | Max spread for entries (0 = ignore) |
+| Trend Filter | `InpUseTrendFilter` | Only enter in the trend direction (checked with the last closed chart bar close) |
+| | `InpTrendMode`, `InpTrendTF`, `InpEMAPeriod`, `InpSTC*`, `InpADX*` | Same trend filters as [Daily EMA Zone Engulfing](#daily-ema-zone-engulfing) |
+| | `InpTrendTSILong`, `InpTrendTSIShort`, `InpTrendTSISignal`, `InpTSIUseSignal` | TSI trend filter settings (separate from the entry TSI) [TSI] |
+| Stop Loss / Take Profit | `InpATRPeriod` / `InpSLATRMult` | SL distance in ATR |
+| | `InpTPRR` | TP as R multiple (0 = no TP, exit on opposite signal / SL) |
+| | `InpUseBreakEven` / `InpBreakEvenAtR` | Move SL to entry after trigger R |
+| | `InpTrailATRMult` | ATR trailing stop distance (0 = off) |
+| Risk | `InpRiskPercent` | Risk per trade in % of balance |
+| EA Identity | `InpMagicNumber`, `InpSlippagePoints`, `InpTradeComment` | EA identity / execution |
+
+---
+
+## CRT
 
 [CRT.mq5](CRT.mq5)
 
@@ -101,7 +147,8 @@ The higher timeframe (HTF) is chosen from the chart timeframe:
 | Pending Limit Cut-off (server time) | `CancelBeforeDailyClose`, `DailyCancelHour`, `DailyCancelMinute` | Delete pending limits before the daily close |
 | | `CancelBeforeWeekend`, `FridayCancelHour`, `FridayCancelMinute` | Delete pending limits before the weekend |
 | Direction Filter | `AllowLongs`, `AllowShorts` | Enable directions |
-| | `UseDailyEMAFilter` / `DailyEMAPeriod` | Longs only above / shorts only below the daily EMA |
+| | `UseTrendFilter` | Only take confirmations in the trend direction (checked with the confirmation close) |
+| | `TrendMode`, `TrendTF`, `EMAPeriod`, `STC*`, `ADX*`, `TSI*` | Same trend filters as [Daily EMA Zone Engulfing](#daily-ema-zone-engulfing) |
 | Trade Settings | `MagicNumber`, `SlippagePoints`, `TradeComment` | EA identity / execution |
 
 ---
@@ -143,8 +190,9 @@ The day is split into four 6-hour sessions (in the target timezone, see `InpSess
 | Market Close | `InpCancelLimitsBeforeClose` / `InpMinutesBeforeClose` | Delete pending limits shortly before the symbol's trade session ends |
 | Break-Even | `InpUseBreakEven` / `InpBreakEvenAtR` | Move SL to entry after trigger R |
 | Direction Filter | `InpTradeShorts`, `InpTradeLongs` | Enable directions |
-| | `InpUseDailyEMAFilter` / `InpDailyEMAPeriod` | Longs only above / shorts only below the daily EMA |
-| EA Identity | `InpMagicNumber`, `InpMaxSlippage` | EA identity / execution |
+| | `InpUseTrendFilter` | Only take confirmations in the trend direction (checked with the confirmation close) |
+| | `InpTrendMode`, `InpTrendTF`, `InpEMAPeriod`, `InpSTC*`, `InpADX*`, `InpTSI*` | Same trend filters as [Daily EMA Zone Engulfing](#daily-ema-zone-engulfing) |
+| EA Identity | `InpMagicNumber`, `InpMaxSlippage`, `InpTradeComment` | EA identity / execution |
 
 ---
 
@@ -154,8 +202,13 @@ The day is split into four 6-hour sessions (in the target timezone, see `InpSess
 
 **Logic** (evaluated once per new bar of the signal timeframe)
 
-1. **Trend:** the signal candle closes above (long) / below (short) the `InpEMAPeriod` EMA of the higher timeframe `InpHTF`.
-2. **Zone:** the two-candle pattern overlaps a higher-timeframe zone scanned over the last `InpZoneLookback` completed HTF bars:
+1. **Trend** on `InpTrendTF`, selected with `InpTrendMode`:
+   - EMA: the signal candle closes above (long) / below (short) the `InpEMAPeriod` EMA.
+   - STC (Schaff Trend Cycle): longs when STC > `InpSTCBuyLevel`, shorts when STC < `InpSTCSellLevel`.
+   - ADX: ADX ≥ `InpADXMin`, longs when +DI > −DI, shorts when −DI > +DI.
+   - TSI (True Strength Index): longs when TSI > 0, shorts when TSI < 0; optionally also above/below its signal line.
+   - STC, ADX and TSI are read from the last closed trend-timeframe bar.
+2. **Zone:** the two-candle pattern overlaps a zone on `InpZoneTF` scanned over the last `InpZoneLookback` completed bars of that timeframe:
    - Bullish order block: bearish candle followed by a candle closing above its high (bearish OB mirrored).
    - Bullish FVG: gap between the high of candle 1 and the low of candle 3 (bearish FVG mirrored).
    - Optionally, zones already broken by an HTF close are ignored.
@@ -167,10 +220,17 @@ The day is split into four 6-hour sessions (in the target timezone, see `InpSess
 
 | Group | Input | Description |
 |---|---|---|
-| Trend filter | `InpHTF` | Higher timeframe for EMA and zones |
-| | `InpEMAPeriod` | EMA period |
-| Daily zones | `InpZoneMode` | Order blocks and FVGs / OB only / FVG only |
-| | `InpZoneLookback` | HTF bars to scan for zones |
+| Trend filter | `InpTrendMode` | EMA / Schaff Trend Cycle / ADX / True Strength Index |
+| | `InpTrendTF` | Timeframe of the trend filter |
+| | `InpEMAPeriod` | EMA period [EMA] |
+| | `InpSTCFast`, `InpSTCSlow`, `InpSTCCycle`, `InpSTCFactor` | STC MACD EMAs, cycle length, smoothing [STC] |
+| | `InpSTCBuyLevel`, `InpSTCSellLevel` | STC thresholds for longs / shorts [STC] |
+| | `InpADXPeriod`, `InpADXMin` | ADX period and minimum trend strength [ADX] |
+| | `InpTSILong`, `InpTSIShort`, `InpTSISignal` | TSI smoothings and signal period [TSI] |
+| | `InpTSIUseSignal` | Also require TSI above/below its signal line [TSI] |
+| Daily zones | `InpZoneTF` | Timeframe the order blocks / FVGs are scanned on |
+| | `InpZoneMode` | Order blocks and FVGs / OB only / FVG only |
+| | `InpZoneLookback` | Zone-timeframe bars to scan for zones |
 | | `InpRemoveMitigated` | Ignore zones broken by an HTF close |
 | Entry | `InpSignalTF` | Engulfing (signal) timeframe |
 | | `InpEnableBuy`, `InpEnableSell` | Enable directions |
@@ -184,18 +244,18 @@ The day is split into four 6-hour sessions (in the target timezone, see `InpSess
 | Breakeven | `InpUseBreakeven`, `InpBETriggerRR`, `InpBEOffsetPips` | Move SL to entry + offset after trigger R |
 | Money management | `InpLotMode` | Fixed lots / risk % of balance |
 | | `InpLots`, `InpRiskPercent` | Fixed lot size / risk per trade |
-| | `InpMagic` | Magic number |
+| | `InpMagic`, `InpTradeComment` | Magic number / trade comment |
 
 ---
 
-## TD Sequential (XAUUSD)
+## TD Sequential
 
-[TDM.mq5](TDM.mq5) – designed for XAUUSD.
+[TDM.mq5](TDM.mq5)
 
 **Logic** (evaluated once per closed bar of the chart timeframe)
 
 1. **Setup:** a TD Sequential setup completes on the last closed bar – exactly 9 consecutive bars with `close < close[4]` (buy) or `close > close[4]` (sell). A 10th bar would mean the setup already fired earlier.
-2. Optional filter: buy only if the last daily close is above the daily EMA, sell only if below.
+2. Optional trend filter (`InpUseTrendFilter`): buy only in the trend direction, checked with the setup bar close. Same filters as [Daily EMA Zone Engulfing](#daily-ema-zone-engulfing).
 3. Market order. Buy: TP at the high of the current month; sell: TP at the low of the current month (`PERIOD_MN1`, shift 0). SL at the same distance on the other side of the entry (1:1). Lot size risks `InpRiskPercent` of balance.
 4. Optional risk reduction: when a new position opens, other positions of this EA that are in drawdown get their TP moved to their entry price.
 
@@ -207,9 +267,10 @@ Multiple positions can be open at the same time – every completed setup opens 
 |---|---|---|
 | Trade Settings | `InpRiskPercent` | Risk per trade in % of balance |
 | | `InpTradeLongs`, `InpTradeShorts` | Trade buy / sell setups |
-| Daily EMA Filter | `InpUseDailyEMAFilter` / `InpDailyEMAPeriod` | Buy only above / sell only below the daily EMA (last daily close) |
+| Trend Filter | `InpUseTrendFilter` | Only buy in the trend direction (checked with the setup bar close) |
+| | `InpTrendMode`, `InpTrendTF`, `InpEMAPeriod`, `InpSTC*`, `InpADX*`, `InpTSI*` | Same trend filters as [Daily EMA Zone Engulfing](#daily-ema-zone-engulfing) |
 | Risk Reduction | `InpTPAtEntryOnNew` | On a new position, move the TP of other losing positions to entry |
-| EA Identity | `InpMagicNumber` | Magic number |
+| EA Identity | `InpMagicNumber`, `InpTradeComment` | Magic number / trade comment |
 
 ---
 
@@ -355,7 +416,8 @@ Run one channel/symbol per test. To compare channels, keep risk %, delay and the
 4. **Stops:** N = ATR. Optional hard stop at `InpStopN` × N from the entry.
 5. **Sizing:** one Unit risks `InpRiskPerN_Percent` of equity per 1N move (or a fixed lot), capped at `InpMaxLot`.
 6. **Pyramiding (optional):** add a Unit every `InpAddStepN` × N in favour, up to `InpMaxUnits`, and trail all stops to `InpStopN` × N from the last close.
-7. Exits are always managed. New entries and pyramiding can be blocked on Mondays and Fridays (both blocked by default) and when the spread is too high.
+7. **Break-even (optional):** with `InpUseBreakEven`, each position's SL is moved to its entry (checked every tick) once price has moved `InpBreakEvenAtR` × R in favour, where R = `InpStopN` × N at entry.
+8. Exits are always managed. New entries and pyramiding can be blocked on Mondays and Fridays (both blocked by default) and when the spread is too high.
 
 **Inputs**
 
@@ -368,9 +430,12 @@ Run one channel/symbol per test. To compare channels, keep risk %, delay and the
 | Volatility / Stops | `InpATRPeriod` | ATR period (N) |
 | | `InpStopN` | Initial stop distance in N |
 | | `InpUseHardStop` | Attach the stop-loss to the order |
+| Break-Even | `InpUseBreakEven` / `InpBreakEvenAtR` | Move SL to entry after trigger R (1R = `InpStopN` × entry N) |
 | Position Sizing | `InpUseRiskSizing`, `InpRiskPerN_Percent` | Volatility sizing: % of equity per 1N |
 | | `InpFixedLot`, `InpMaxLot` | Fixed lot (sizing off) and hard lot cap |
 | Pyramiding | `InpUsePyramiding`, `InpMaxUnits`, `InpAddStepN` | Add Units in favour of the trade |
+| Trend Filter | `InpUseTrendFilter` | Only take new breakouts in the trend direction (checked with the breakout bar close; pyramiding is not filtered) |
+| | `InpTrendMode`, `InpTrendTF`, `InpEMAPeriod`, `InpSTC*`, `InpADX*`, `InpTSI*` | Same trend filters as [Daily EMA Zone Engulfing](#daily-ema-zone-engulfing) |
 | Trade Control | `InpMagic`, `InpSlippagePoints`, `InpTradeComment` | EA identity / execution |
 | | `InpMaxSpreadPoints` | Max spread for entries (0 = ignore) |
 | | `InpTradeMonday`, `InpTradeFriday` | Allow new entries on Monday / Friday (server time) |
@@ -408,4 +473,4 @@ Run one channel/symbol per test. To compare channels, keep risk %, delay and the
 | | `InpAllowConcurrentSetups` | Take new setups while a position is open |
 | | `InpUseBreakEven` / `InpBreakEvenAtR` | Move SL to entry after trigger R |
 | | `InpCloseAtNewSession` | Close open positions when the next session starts |
-| EA Identity | `InpMagicNumber`, `InpMaxSlippage` | EA identity / execution |
+| EA Identity | `InpMagicNumber`, `InpMaxSlippage`, `InpTradeComment` | EA identity / execution |

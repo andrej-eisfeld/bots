@@ -46,6 +46,14 @@
 
 #include <Trade/Trade.mqh>
 
+enum ENUM_TREND_MODE
+{
+   TREND_EMA = 0, // Close above/below EMA
+   TREND_STC = 1, // Schaff Trend Cycle
+   TREND_ADX = 2, // ADX + DI direction
+   TREND_TSI = 3  // True Strength Index
+};
+
 //====================== INPUTS ========================================
 input group "=== General ==="
 input ENUM_TIMEFRAMES InpTimeframe = PERIOD_CURRENT; // Working timeframe (Turtles used D1)
@@ -66,6 +74,10 @@ input int    InpATRPeriod   = 20;   // ATR period (N)
 input double InpStopN       = 2.0;  // Initial stop distance in N (ATR) units
 input bool   InpUseHardStop = true; // Attach a 2N hard stop-loss order
 
+input group "=== Break-Even ==="
+input bool   InpUseBreakEven = false; // Move SL to entry after reaching trigger R
+input double InpBreakEvenAtR = 1.0;   // R multiple that triggers break-even (1R = InpStopN x entry N)
+
 input group "=== Position Sizing ==="
 input bool   InpUseRiskSizing   = true; // Size by volatility (% risk per 1N)
 input double InpRiskPerN_Percent= 1.0;  // % of equity risked per 1N move (Unit)
@@ -76,6 +88,24 @@ input group "=== Pyramiding (adding units) ==="
 input bool   InpUsePyramiding = false; // Add units as the trade moves in favour
 input int    InpMaxUnits      = 4;     // Max units per direction (incl. first)
 input double InpAddStepN      = 0.5;   // Add another unit every this many N
+
+input group "=== Trend Filter ==="
+input bool            InpUseTrendFilter = false;     // Only enter in the direction of the trend
+input ENUM_TREND_MODE InpTrendMode      = TREND_EMA; // Trend filter
+input ENUM_TIMEFRAMES InpTrendTF        = PERIOD_D1; // Trend timeframe
+input int             InpEMAPeriod      = 50;        // EMA period                       [EMA]
+input int             InpSTCFast        = 23;        // STC fast EMA                     [STC]
+input int             InpSTCSlow        = 50;        // STC slow EMA                     [STC]
+input int             InpSTCCycle       = 10;        // STC cycle length                 [STC]
+input double          InpSTCFactor      = 0.5;       // STC smoothing factor (0-1)       [STC]
+input double          InpSTCBuyLevel    = 75.0;      // Longs only when STC above        [STC]
+input double          InpSTCSellLevel   = 25.0;      // Shorts only when STC below       [STC]
+input int             InpADXPeriod      = 14;        // ADX period                       [ADX]
+input double          InpADXMin         = 25.0;      // Minimum ADX (trend strength)     [ADX]
+input int             InpTSILong        = 25;        // TSI long (first) smoothing       [TSI]
+input int             InpTSIShort       = 13;        // TSI short (second) smoothing     [TSI]
+input int             InpTSISignal      = 7;         // TSI signal line period           [TSI]
+input bool            InpTSIUseSignal   = false;     // Also require TSI above/below signal [TSI]
 
 input group "=== Trade Control ==="
 input long   InpMagic          = 990046; // Magic number
@@ -91,6 +121,7 @@ ENUM_TIMEFRAMES gTF;
 string          gSym;
 datetime        gLastBarTime = 0;
 int             gATRHandle   = INVALID_HANDLE;
+int             gTrendHandle = INVALID_HANDLE; // EMA or ADX, depending on InpTrendMode
 
 // --- Phantom S1 tracker (drives the "last S1 signal was a win" filter) ---
 bool   gPhantActive   = false;   // a phantom S1 trade is currently open
@@ -154,6 +185,31 @@ int OnInit()
       return(INIT_FAILED);
    }
 
+   if(InpUseBreakEven && (InpBreakEvenAtR <= 0.0 || InpStopN <= 0.0))
+   {
+      Print("[TURTLE] InpBreakEvenAtR and InpStopN must be positive for break-even.");
+      return(INIT_PARAMETERS_INCORRECT);
+   }
+
+   if(InpUseTrendFilter)
+   {
+      if(InpEMAPeriod <= 0 || InpSTCFast <= 0 || InpSTCSlow <= 0 || InpSTCCycle <= 0 || InpSTCFactor <= 0.0 || InpSTCFactor > 1.0 ||
+         InpADXPeriod <= 0 || InpTSILong <= 0 || InpTSIShort <= 0 || InpTSISignal <= 0)
+      {
+         Print("[TURTLE] Invalid trend filter inputs.");
+         return(INIT_PARAMETERS_INCORRECT);
+      }
+      if(InpTrendMode == TREND_EMA)
+         gTrendHandle = iMA(gSym, InpTrendTF, InpEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
+      else if(InpTrendMode == TREND_ADX)
+         gTrendHandle = iADX(gSym, InpTrendTF, InpADXPeriod);
+      if((InpTrendMode == TREND_EMA || InpTrendMode == TREND_ADX) && gTrendHandle == INVALID_HANDLE)
+      {
+         Print("[TURTLE] Failed to create trend filter handle.");
+         return(INIT_FAILED);
+      }
+   }
+
    gTrade.SetExpertMagicNumber(InpMagic);
    gTrade.SetDeviationInPoints(InpSlippagePoints);
    gTrade.SetTypeFillingBySymbol(gSym);
@@ -175,6 +231,8 @@ void OnDeinit(const int reason)
 {
    if(gATRHandle != INVALID_HANDLE)
       IndicatorRelease(gATRHandle);
+   if(gTrendHandle != INVALID_HANDLE)
+      IndicatorRelease(gTrendHandle);
 }
 
 //+------------------------------------------------------------------+
@@ -357,6 +415,53 @@ void TrailStops(int dir, double newStop)
 }
 
 //+------------------------------------------------------------------+
+//| Move SL to entry once price has moved InpBreakEvenAtR * R.       |
+//| R is the initial stop distance (InpStopN x N at entry), so it is |
+//| unaffected by pyramiding trails or a missing hard stop.          |
+//+------------------------------------------------------------------+
+void ManageBreakEven()
+{
+   int    digits     = (int)SymbolInfoInteger(gSym, SYMBOL_DIGITS);
+   double bid        = SymbolInfoDouble(gSym, SYMBOL_BID);
+   double ask        = SymbolInfoDouble(gSym, SYMBOL_ASK);
+   double stopsLevel = SymbolInfoInteger(gSym, SYMBOL_TRADE_STOPS_LEVEL) * SymbolInfoDouble(gSym, SYMBOL_POINT);
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(!SelectOwn(i)) continue;
+      ulong  ticket = PositionGetInteger(POSITION_TICKET);
+      double entry  = PositionGetDouble(POSITION_PRICE_OPEN);
+      double sl     = PositionGetDouble(POSITION_SL);
+      double tp     = PositionGetDouble(POSITION_TP);
+      bool   isBuy  = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY);
+      double beSL   = NormalizeDouble(entry, digits);
+
+      if(sl != 0.0 && (isBuy ? sl >= beSL : sl <= beSL)) continue; // already at or beyond entry
+
+      // N used at entry = ATR of the bar closed just before the opening bar.
+      int shift = iBarShift(gSym, gTF, (datetime)PositionGetInteger(POSITION_TIME));
+      if(shift < 0) continue;
+      double atr[];
+      if(CopyBuffer(gATRHandle, 0, shift + 1, 1, atr) < 1) continue;
+      double risk = InpStopN * atr[0];
+      if(risk <= 0.0) continue;
+
+      if(isBuy)
+      {
+         if(bid - entry >= risk * InpBreakEvenAtR && bid - beSL > stopsLevel)
+            if(gTrade.PositionModify(ticket, beSL, tp))
+               PrintFormat("[TURTLE] Break-even: LONG #%I64u SL moved to %.5f", ticket, beSL);
+      }
+      else
+      {
+         if(entry - ask >= risk * InpBreakEvenAtR && beSL - ask > stopsLevel)
+            if(gTrade.PositionModify(ticket, beSL, tp))
+               PrintFormat("[TURTLE] Break-even: SHORT #%I64u SL moved to %.5f", ticket, beSL);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
 //| Update the phantom S1 signal tracker (the S1 win/loss filter)    |
 //+------------------------------------------------------------------+
 void UpdatePhantomS1(double n)
@@ -469,7 +574,7 @@ void OpenUnit(int dir, bool isS2, double n)
    double lot    = CalcUnitLot(n);
    if(lot <= 0.0) return;
 
-   string comment = InpTradeComment + (isS2 ? "_S2" : "_S1");
+   string comment = InpTradeComment + (isS2 ? "_S2" : "_S1") + "_" + StringSubstr(EnumToString(gTF), 7);
    double stopDist = InpStopN * n;
 
    if(dir > 0)
@@ -538,6 +643,147 @@ void ManagePyramiding(double n)
 }
 
 //+------------------------------------------------------------------+
+//| EMA over an oldest-first array, seeded with the first value      |
+//+------------------------------------------------------------------+
+void EmaSeries(const double &src[], int period, double &dst[])
+{
+   int n = ArraySize(src);
+   ArrayResize(dst, n);
+   if(n == 0)
+      return;
+   double k = 2.0 / (period + 1.0);
+   dst[0] = src[0];
+   for(int i = 1; i < n; i++)
+      dst[i] = dst[i - 1] + k * (src[i] - dst[i - 1]);
+}
+
+//+------------------------------------------------------------------+
+//| Stochastic of src over len bars, smoothed by factor (STC step)   |
+//+------------------------------------------------------------------+
+void StochSmooth(const double &src[], int len, double factor, double &dst[])
+{
+   int n = ArraySize(src);
+   ArrayResize(dst, n);
+   for(int i = 0; i < n; i++)
+   {
+      double lo = src[i], hi = src[i];
+      for(int j = MathMax(0, i - len + 1); j < i; j++)
+      {
+         lo = MathMin(lo, src[j]);
+         hi = MathMax(hi, src[j]);
+      }
+      double prev = (i > 0) ? dst[i - 1] : 50.0;
+      double raw  = (hi > lo) ? (src[i] - lo) / (hi - lo) * 100.0 : prev;
+      dst[i] = prev + factor * (raw - prev);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Schaff Trend Cycle of the last closed trend-timeframe bar        |
+//+------------------------------------------------------------------+
+bool CalcSTC(double &stc)
+{
+   int bars = MathMax(300, (InpSTCSlow + InpSTCCycle) * 6);
+   double c[];
+   if(CopyClose(gSym, InpTrendTF, 1, bars, c) != bars)
+      return false;
+
+   double ef[], es[], macd[], pf[], st[];
+   EmaSeries(c, InpSTCFast, ef);
+   EmaSeries(c, InpSTCSlow, es);
+   ArrayResize(macd, bars);
+   for(int i = 0; i < bars; i++)
+      macd[i] = ef[i] - es[i];
+
+   StochSmooth(macd, InpSTCCycle, InpSTCFactor, pf);
+   StochSmooth(pf, InpSTCCycle, InpSTCFactor, st);
+   stc = st[bars - 1];
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| True Strength Index + signal line of the last closed trend bar   |
+//+------------------------------------------------------------------+
+bool CalcTSI(double &tsi, double &signal)
+{
+   int bars = MathMax(300, (InpTSILong + InpTSIShort + InpTSISignal) * 6);
+   double c[];
+   if(CopyClose(gSym, InpTrendTF, 1, bars + 1, c) != bars + 1)
+      return false;
+
+   double mom[], absMom[];
+   ArrayResize(mom, bars);
+   ArrayResize(absMom, bars);
+   for(int i = 0; i < bars; i++)
+   {
+      mom[i]    = c[i + 1] - c[i];
+      absMom[i] = MathAbs(mom[i]);
+   }
+
+   double m1[], m2[], a1[], a2[], t[], sig[];
+   EmaSeries(mom, InpTSILong, m1);
+   EmaSeries(m1, InpTSIShort, m2);
+   EmaSeries(absMom, InpTSILong, a1);
+   EmaSeries(a1, InpTSIShort, a2);
+   ArrayResize(t, bars);
+   for(int i = 0; i < bars; i++)
+      t[i] = (a2[i] > 0.0) ? 100.0 * m2[i] / a2[i] : 0.0;
+   EmaSeries(t, InpTSISignal, sig);
+
+   tsi    = t[bars - 1];
+   signal = sig[bars - 1];
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Trend filter. EMA uses the forming trend bar (vs. signal close), |
+//| the oscillators use the last closed trend bar.                   |
+//+------------------------------------------------------------------+
+bool TrendAllows(bool isBuy, double close)
+{
+   if(!InpUseTrendFilter)
+      return true;
+   switch(InpTrendMode)
+   {
+      case TREND_EMA:
+      {
+         double ema[1];
+         if(CopyBuffer(gTrendHandle, 0, 0, 1, ema) != 1)
+            return false;
+         return isBuy ? close > ema[0] : close < ema[0];
+      }
+      case TREND_ADX:
+      {
+         double adx[1], pdi[1], mdi[1];
+         if(CopyBuffer(gTrendHandle, MAIN_LINE, 1, 1, adx) != 1 ||
+            CopyBuffer(gTrendHandle, PLUSDI_LINE, 1, 1, pdi) != 1 ||
+            CopyBuffer(gTrendHandle, MINUSDI_LINE, 1, 1, mdi) != 1)
+            return false;
+         if(adx[0] < InpADXMin)
+            return false;
+         return isBuy ? pdi[0] > mdi[0] : mdi[0] > pdi[0];
+      }
+      case TREND_STC:
+      {
+         double stc = 0.0;
+         if(!CalcSTC(stc))
+            return false;
+         return isBuy ? stc > InpSTCBuyLevel : stc < InpSTCSellLevel;
+      }
+      case TREND_TSI:
+      {
+         double tsi = 0.0, sig = 0.0;
+         if(!CalcTSI(tsi, sig))
+            return false;
+         if(isBuy)
+            return tsi > 0.0 && (!InpTSIUseSignal || tsi > sig);
+         return tsi < 0.0 && (!InpTSIUseSignal || tsi < sig);
+      }
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
 //| Evaluate breakout entries                                        |
 //+------------------------------------------------------------------+
 void EvaluateEntries(double n)
@@ -555,11 +801,12 @@ void EvaluateEntries(double n)
    double entryLowS2  = DonchianLow (InpEntryS2, 2);
 
    bool s1Allowed = !InpUseS1Filter || !gHaveS1Result || !gLastS1Win;
+   double c1      = iClose(gSym, gTF, 1);
 
    // ----- LONG -----
    bool longS2 = InpUseS2 && (h1 >= entryHighS2);
    bool longS1 = InpUseS1 && s1Allowed && (h1 >= entryHighS1);
-   if(longS2 || longS1)
+   if((longS2 || longS1) && TrendAllows(true, c1))
    {
       OpenUnit(+1, longS2, n);   // prefer S2 (wider exit) when both trigger
       return;
@@ -568,7 +815,7 @@ void EvaluateEntries(double n)
    // ----- SHORT -----
    bool shortS2 = InpUseS2 && (l1 <= entryLowS2);
    bool shortS1 = InpUseS1 && s1Allowed && (l1 <= entryLowS1);
-   if(shortS2 || shortS1)
+   if((shortS2 || shortS1) && TrendAllows(false, c1))
    {
       OpenUnit(-1, shortS2, n);
       return;
@@ -580,6 +827,9 @@ void EvaluateEntries(double n)
 //+------------------------------------------------------------------+
 void OnTick()
 {
+   if(InpUseBreakEven)
+      ManageBreakEven();
+
    // Act once per newly closed bar of the working timeframe.
    datetime t = iTime(gSym, gTF, 0);
    if(t == gLastBarTime)

@@ -32,6 +32,14 @@
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
 
+enum ENUM_TREND_MODE
+{
+   TREND_EMA = 0, // Close above/below EMA
+   TREND_STC = 1, // Schaff Trend Cycle
+   TREND_ADX = 2, // ADX + DI direction
+   TREND_TSI = 3  // True Strength Index
+};
+
 //--- Input Parameters
 input group "=== Risk Management ==="
 input double   InpRiskPercent     = 0.1;   // Risk % of balance per trade
@@ -66,17 +74,34 @@ input double   InpBreakEvenAtR   = 1.0;    // R multiple that triggers break-eve
 input group "=== Direction Filter ==="
 input bool     InpTradeShorts    = true;   // Allow Shorts (session-High sweep)
 input bool     InpTradeLongs     = true;   // Allow Longs  (session-Low sweep)
-input bool     InpUseDailyEMAFilter = false; // Longs only above / shorts only below the daily EMA
-input int      InpDailyEMAPeriod    = 50;    // Daily EMA period
+
+input group "=== Trend Filter ==="
+input bool            InpUseTrendFilter = false;     // Only trade in the direction of the trend
+input ENUM_TREND_MODE InpTrendMode      = TREND_EMA; // Trend filter
+input ENUM_TIMEFRAMES InpTrendTF        = PERIOD_D1; // Trend timeframe
+input int             InpEMAPeriod      = 50;        // EMA period                       [EMA]
+input int             InpSTCFast        = 23;        // STC fast EMA                     [STC]
+input int             InpSTCSlow        = 50;        // STC slow EMA                     [STC]
+input int             InpSTCCycle       = 10;        // STC cycle length                 [STC]
+input double          InpSTCFactor      = 0.5;       // STC smoothing factor (0-1)       [STC]
+input double          InpSTCBuyLevel    = 75.0;      // Longs only when STC above        [STC]
+input double          InpSTCSellLevel   = 25.0;      // Shorts only when STC below       [STC]
+input int             InpADXPeriod      = 14;        // ADX period                       [ADX]
+input double          InpADXMin         = 25.0;      // Minimum ADX (trend strength)     [ADX]
+input int             InpTSILong        = 25;        // TSI long (first) smoothing       [TSI]
+input int             InpTSIShort       = 13;        // TSI short (second) smoothing     [TSI]
+input int             InpTSISignal      = 7;         // TSI signal line period           [TSI]
+input bool            InpTSIUseSignal   = false;     // Also require TSI above/below signal [TSI]
 
 input group "=== EA Identity ==="
 input int      InpMagicNumber    = 705705; // Magic Number
+input string   InpTradeComment   = "QT CRT"; // Trade comment (direction and timeframe are appended)
 input int      InpMaxSlippage    = 30;     // Max slippage (points)
 
 //--- Global Objects
 CTrade         trade;
 CPositionInfo  posInfo;
-int            g_dailyEMAHandle = INVALID_HANDLE;
+int            g_trendHandle = INVALID_HANDLE; // EMA or ADX, depending on InpTrendMode
 
 //--- Session tracking
 int    g_currentSession   = 0;     // 1=Asian 2=London 3=NY 4=Fourth 0=none
@@ -124,12 +149,21 @@ int OnInit()
    if(Period() != PERIOD_M15)
       Print("WARNING: EA designed for M15. Current timeframe differs.");
 
-   if(InpUseDailyEMAFilter)
+   if(InpUseTrendFilter)
    {
-      g_dailyEMAHandle = iMA(_Symbol, PERIOD_D1, InpDailyEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
-      if(g_dailyEMAHandle == INVALID_HANDLE)
+      if(InpEMAPeriod <= 0 || InpSTCFast <= 0 || InpSTCSlow <= 0 || InpSTCCycle <= 0 || InpSTCFactor <= 0.0 || InpSTCFactor > 1.0 ||
+         InpADXPeriod <= 0 || InpTSILong <= 0 || InpTSIShort <= 0 || InpTSISignal <= 0)
       {
-         Print("Failed to create daily EMA handle.");
+         Print("Invalid trend filter inputs.");
+         return(INIT_PARAMETERS_INCORRECT);
+      }
+      if(InpTrendMode == TREND_EMA)
+         g_trendHandle = iMA(_Symbol, InpTrendTF, InpEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
+      else if(InpTrendMode == TREND_ADX)
+         g_trendHandle = iADX(_Symbol, InpTrendTF, InpADXPeriod);
+      if((InpTrendMode == TREND_EMA || InpTrendMode == TREND_ADX) && g_trendHandle == INVALID_HANDLE)
+      {
+         Print("Failed to create trend filter handle.");
          return(INIT_FAILED);
       }
    }
@@ -144,8 +178,8 @@ int OnInit()
 //+------------------------------------------------------------------+
 void OnDeinit(const int reason)
 {
-   if(g_dailyEMAHandle != INVALID_HANDLE)
-      IndicatorRelease(g_dailyEMAHandle);
+   if(g_trendHandle != INVALID_HANDLE)
+      IndicatorRelease(g_trendHandle);
    Print("Quarterly Theory CRT EA removed. Reason: ", reason);
 }
 
@@ -386,8 +420,8 @@ void ExecuteTrade(bool isBuy, double slPrice)
       return;
    }
 
-   bool ok = isBuy ? trade.Buy(lots, _Symbol, entry, sl, tp, "QT CRT Long")
-                   : trade.Sell(lots, _Symbol, entry, sl, tp, "QT CRT Short");
+   bool ok = isBuy ? trade.Buy(lots, _Symbol, entry, sl, tp, InpTradeComment + " Long" + TFSuffix(PERIOD_M15))
+                   : trade.Sell(lots, _Symbol, entry, sl, tp, InpTradeComment + " Short" + TFSuffix(PERIOD_M15));
 
    if(ok)
       Print((isBuy ? "BUY " : "SELL "), lots, " lots | risk=", InpRiskPercent,
@@ -395,6 +429,16 @@ void ExecuteTrade(bool isBuy, double slPrice)
             " SL=", sl, " TP=", tp);
    else
       Print("Order failed: ", trade.ResultRetcode(), " - ", trade.ResultRetcodeDescription());
+}
+
+//+------------------------------------------------------------------+
+//| Timeframe suffix for trade comments, e.g. "_M15"                 |
+//+------------------------------------------------------------------+
+string TFSuffix(ENUM_TIMEFRAMES tf = PERIOD_CURRENT)
+{
+   if(tf == PERIOD_CURRENT)
+      tf = (ENUM_TIMEFRAMES)_Period;
+   return "_" + StringSubstr(EnumToString(tf), 7);
 }
 
 //+------------------------------------------------------------------+
@@ -426,8 +470,9 @@ void PlaceLimitOrder(bool isBuy, double price, double slPrice, string tag)
 
    // Many brokers reject IOC filling on pending orders
    trade.SetTypeFilling(ORDER_FILLING_RETURN);
-   bool ok = isBuy ? trade.BuyLimit (lots, px, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "QT CRT Long "  + tag)
-                   : trade.SellLimit(lots, px, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "QT CRT Short " + tag);
+   string comment = InpTradeComment + (isBuy ? " Long " : " Short ") + tag + TFSuffix(PERIOD_M15);
+   bool ok = isBuy ? trade.BuyLimit (lots, px, _Symbol, sl, tp, ORDER_TIME_GTC, 0, comment)
+                   : trade.SellLimit(lots, px, _Symbol, sl, tp, ORDER_TIME_GTC, 0, comment);
    trade.SetTypeFilling(ORDER_FILLING_IOC);
 
    if(ok)
@@ -472,16 +517,144 @@ bool HasFVG(bool isBuy, int fromShift)
 }
 
 //+------------------------------------------------------------------+
-//| Daily EMA bias from the last closed daily candle                 |
+//| EMA over an oldest-first array, seeded with the first value      |
 //+------------------------------------------------------------------+
-bool DailyEMAAllows(bool isBuy)
+void EmaSeries(const double &src[], int period, double &dst[])
 {
-   if(!InpUseDailyEMAFilter) return true;
-   double ema[1];
-   if(CopyBuffer(g_dailyEMAHandle, 0, 1, 1, ema) < 1) return false;
-   double close = iClose(_Symbol, PERIOD_D1, 1);
-   if(close == 0) return false;
-   return isBuy ? close > ema[0] : close < ema[0];
+   int n = ArraySize(src);
+   ArrayResize(dst, n);
+   if(n == 0)
+      return;
+   double k = 2.0 / (period + 1.0);
+   dst[0] = src[0];
+   for(int i = 1; i < n; i++)
+      dst[i] = dst[i - 1] + k * (src[i] - dst[i - 1]);
+}
+
+//+------------------------------------------------------------------+
+//| Stochastic of src over len bars, smoothed by factor (STC step)   |
+//+------------------------------------------------------------------+
+void StochSmooth(const double &src[], int len, double factor, double &dst[])
+{
+   int n = ArraySize(src);
+   ArrayResize(dst, n);
+   for(int i = 0; i < n; i++)
+   {
+      double lo = src[i], hi = src[i];
+      for(int j = MathMax(0, i - len + 1); j < i; j++)
+      {
+         lo = MathMin(lo, src[j]);
+         hi = MathMax(hi, src[j]);
+      }
+      double prev = (i > 0) ? dst[i - 1] : 50.0;
+      double raw  = (hi > lo) ? (src[i] - lo) / (hi - lo) * 100.0 : prev;
+      dst[i] = prev + factor * (raw - prev);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Schaff Trend Cycle of the last closed trend-timeframe bar        |
+//+------------------------------------------------------------------+
+bool CalcSTC(double &stc)
+{
+   int bars = MathMax(300, (InpSTCSlow + InpSTCCycle) * 6);
+   double c[];
+   if(CopyClose(_Symbol, InpTrendTF, 1, bars, c) != bars)
+      return false;
+
+   double ef[], es[], macd[], pf[], st[];
+   EmaSeries(c, InpSTCFast, ef);
+   EmaSeries(c, InpSTCSlow, es);
+   ArrayResize(macd, bars);
+   for(int i = 0; i < bars; i++)
+      macd[i] = ef[i] - es[i];
+
+   StochSmooth(macd, InpSTCCycle, InpSTCFactor, pf);
+   StochSmooth(pf, InpSTCCycle, InpSTCFactor, st);
+   stc = st[bars - 1];
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| True Strength Index + signal line of the last closed trend bar   |
+//+------------------------------------------------------------------+
+bool CalcTSI(double &tsi, double &signal)
+{
+   int bars = MathMax(300, (InpTSILong + InpTSIShort + InpTSISignal) * 6);
+   double c[];
+   if(CopyClose(_Symbol, InpTrendTF, 1, bars + 1, c) != bars + 1)
+      return false;
+
+   double mom[], absMom[];
+   ArrayResize(mom, bars);
+   ArrayResize(absMom, bars);
+   for(int i = 0; i < bars; i++)
+   {
+      mom[i]    = c[i + 1] - c[i];
+      absMom[i] = MathAbs(mom[i]);
+   }
+
+   double m1[], m2[], a1[], a2[], t[], sig[];
+   EmaSeries(mom, InpTSILong, m1);
+   EmaSeries(m1, InpTSIShort, m2);
+   EmaSeries(absMom, InpTSILong, a1);
+   EmaSeries(a1, InpTSIShort, a2);
+   ArrayResize(t, bars);
+   for(int i = 0; i < bars; i++)
+      t[i] = (a2[i] > 0.0) ? 100.0 * m2[i] / a2[i] : 0.0;
+   EmaSeries(t, InpTSISignal, sig);
+
+   tsi    = t[bars - 1];
+   signal = sig[bars - 1];
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Trend filter. EMA uses the forming trend bar (vs. signal close), |
+//| the oscillators use the last closed trend bar.                   |
+//+------------------------------------------------------------------+
+bool TrendAllows(bool isBuy, double close)
+{
+   if(!InpUseTrendFilter)
+      return true;
+   switch(InpTrendMode)
+   {
+      case TREND_EMA:
+      {
+         double ema[1];
+         if(CopyBuffer(g_trendHandle, 0, 0, 1, ema) != 1)
+            return false;
+         return isBuy ? close > ema[0] : close < ema[0];
+      }
+      case TREND_ADX:
+      {
+         double adx[1], pdi[1], mdi[1];
+         if(CopyBuffer(g_trendHandle, MAIN_LINE, 1, 1, adx) != 1 ||
+            CopyBuffer(g_trendHandle, PLUSDI_LINE, 1, 1, pdi) != 1 ||
+            CopyBuffer(g_trendHandle, MINUSDI_LINE, 1, 1, mdi) != 1)
+            return false;
+         if(adx[0] < InpADXMin)
+            return false;
+         return isBuy ? pdi[0] > mdi[0] : mdi[0] > pdi[0];
+      }
+      case TREND_STC:
+      {
+         double stc = 0.0;
+         if(!CalcSTC(stc))
+            return false;
+         return isBuy ? stc > InpSTCBuyLevel : stc < InpSTCSellLevel;
+      }
+      case TREND_TSI:
+      {
+         double tsi = 0.0, sig = 0.0;
+         if(!CalcTSI(tsi, sig))
+            return false;
+         if(isBuy)
+            return tsi > 0.0 && (!InpTSIUseSignal || tsi > sig);
+         return tsi < 0.0 && (!InpTSIUseSignal || tsi < sig);
+      }
+   }
+   return false;
 }
 
 //+------------------------------------------------------------------+
@@ -494,9 +667,9 @@ void ExecuteSignal(bool isBuy, double sl, double fibAnchor, double fibRange, int
    if(!InpAllowConcurrentSetups && (HasOpenPosition() || HasPendingOrders()))
       return;
 
-   if(!DailyEMAAllows(isBuy))
+   if(!TrendAllows(isBuy, iClose(_Symbol, PERIOD_M15, 1)))
    {
-      Print((isBuy ? "Long" : "Short"), " signal skipped: against daily EMA ", InpDailyEMAPeriod, ".");
+      Print((isBuy ? "Long" : "Short"), " signal skipped: against ", EnumToString(InpTrendMode), " trend filter.");
       return;
    }
 

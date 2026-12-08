@@ -81,6 +81,7 @@ input bool   InpCloseAtNewSession     = false; // Close open positions when the 
 input group "=== EA Identity ==="
 input int    InpMagicNumber = 707070; // Magic Number
 input int    InpMaxSlippage = 30;     // Max slippage (points)
+input string InpTradeComment = "VAR"; // Trade comment (direction and timeframe are appended)
 
 //+------------------------------------------------------------------+
 //| Breakout / reclaim state machine for one value area              |
@@ -523,8 +524,9 @@ void ExecuteSignal(bool isBuy, double extreme, double vah, double val, double po
    if(lots <= 0.0)
       return;
 
-   bool ok = isBuy ? trade.Buy (lots, _Symbol, entry, sl, tp, "VAR Long")
-                   : trade.Sell(lots, _Symbol, entry, sl, tp, "VAR Short");
+   string comment = InpTradeComment + (isBuy ? " Long" : " Short") + "_" + StringSubstr(EnumToString((ENUM_TIMEFRAMES)_Period), 7);
+   bool ok = isBuy ? trade.Buy (lots, _Symbol, entry, sl, tp, comment)
+                   : trade.Sell(lots, _Symbol, entry, sl, tp, comment);
    if(ok)
       Print((isBuy ? "BUY " : "SELL "), lots, " lots | entry=", entry, " SL=", sl, " TP=", tp,
             " | R:R=", DoubleToString(rr, 2), " | VAH=", vah, " VAL=", val, " POC=", poc);
