@@ -8,6 +8,7 @@ MetaTrader 5 Expert Advisors (EAs).
 | [CCI_Hull.mq5](CCI_Hull.mq5) | TSI CCI Hull | Any | TSI signal slope + Hull-based CCI and Hull MA direction, stop-and-reverse |
 | [CRT.mq5](CRT.mq5) | CRT OTE | M15 / H1 / H4 | Candle Range Theory sweep of the higher-timeframe candle + OTE limit entries |
 | [QT.mt5](QT.mt5) | Quarterly Theory CRT | M15 | CRT sweep of the previous 6-hour session high/low |
+| [PnLDashboard.mq5](PnLDashboard.mq5) | PnL Dashboard | Any | No trading – chart table with the closed and open PnL per trade comment + symbol of all EAs |
 | [DailyKeyZones.mq5](DailyKeyZones.mq5) | Daily EMA Zone Engulfing | Any lower TF (zones from D1) | Engulfing candle inside a daily order block / FVG, in the direction of the daily EMA |
 | [TDM.mq5](TDM.mq5) | TD Sequential (XAUUSD) | Any | Entry on a completed TD Sequential buy or sell setup |
 | [TelegramSignal.mq5](TelegramSignal.mq5) | Telegram Signal | Any | Executes BUY / SELL signals posted in a Telegram channel, with control commands |
@@ -255,9 +256,11 @@ The day is split into four 6-hour sessions (in the target timezone, see `InpSess
 **Logic** (evaluated once per closed bar of the chart timeframe)
 
 1. **Setup:** a TD Sequential setup completes on the last closed bar – exactly 9 consecutive bars with `close < close[4]` (buy) or `close > close[4]` (sell). A 10th bar would mean the setup already fired earlier.
-2. Optional trend filter (`InpUseTrendFilter`): buy only in the trend direction, checked with the setup bar close. Same filters as [Daily EMA Zone Engulfing](#daily-ema-zone-engulfing).
-3. Market order. Buy: TP at the high of the current month; sell: TP at the low of the current month (`PERIOD_MN1`, shift 0). SL at the same distance on the other side of the entry (1:1). Lot size risks `InpRiskPercent` of balance.
-4. Optional risk reduction: when a new position opens, other positions of this EA that are in drawdown get their TP moved to their entry price.
+2. Optional trend filter (`InpUseTrendFilter`): trade only in the trend direction, checked with the setup bar close. Same filters as [Daily EMA Zone Engulfing](#daily-ema-zone-engulfing).
+3. Market order, lot size risks `InpRiskPercent` of balance.
+   - SL (`InpSLMode`): `InpATRMultiplier` × ATR from the entry, or beyond the wick of the setup bar (+ `InpWickBufferPts`).
+   - TP (`InpTPMode`): `InpRRMultiple` × SL distance, or the most recent pivot high (buy) / low (sell) beyond the entry. Without such a pivot the trade is skipped.
+4. Optional risk reduction: when a new position opens, other positions of this EA that are in drawdown get their TP moved to their entry price. Optionally the SL is moved to entry once a position reaches 1R.
 
 Multiple positions can be open at the same time – every completed setup opens a new trade.
 
@@ -267,9 +270,16 @@ Multiple positions can be open at the same time – every completed setup opens 
 |---|---|---|
 | Trade Settings | `InpRiskPercent` | Risk per trade in % of balance |
 | | `InpTradeLongs`, `InpTradeShorts` | Trade buy / sell setups |
-| Trend Filter | `InpUseTrendFilter` | Only buy in the trend direction (checked with the setup bar close) |
+| Trend Filter | `InpUseTrendFilter` | Only trade in the trend direction (checked with the setup bar close) |
 | | `InpTrendMode`, `InpTrendTF`, `InpEMAPeriod`, `InpSTC*`, `InpADX*`, `InpTSI*` | Same trend filters as [Daily EMA Zone Engulfing](#daily-ema-zone-engulfing) |
+| Stop Loss | `InpSLMode` | ATR distance / last candle wick |
+| | `InpATRPeriod`, `InpATRMultiplier` | ATR settings [SL_ATR] |
+| | `InpWickBufferPts` | Buffer beyond the wick in points [SL_WICK] |
+| Take Profit | `InpTPMode` | Most recent pivot / R multiple |
+| | `InpRRMultiple` | Reward:risk multiple [TP_RR] |
+| | `InpPivotStrength`, `InpPivotLookback` | Bars on each side of a pivot, max bars searched [TP_PIVOT] |
 | Risk Reduction | `InpTPAtEntryOnNew` | On a new position, move the TP of other losing positions to entry |
+| | `InpBreakEvenAt1R` | Move SL to entry once a position reaches 1R |
 | EA Identity | `InpMagicNumber`, `InpTradeComment` | Magic number / trade comment |
 
 ---
@@ -474,3 +484,28 @@ Run one channel/symbol per test. To compare channels, keep risk %, delay and the
 | | `InpUseBreakEven` / `InpBreakEvenAtR` | Move SL to entry after trigger R |
 | | `InpCloseAtNewSession` | Close open positions when the next session starts |
 | EA Identity | `InpMagicNumber`, `InpMaxSlippage`, `InpTradeComment` | EA identity / execution |
+
+---
+
+## PnL Dashboard
+
+[PnLDashboard.mq5](PnLDashboard.mq5) – monitoring only, places no orders.
+
+**Logic**
+
+1. Reads the full deal history of the account (all symbols, all magic numbers) on start, every `RefreshSeconds` and on every new deal.
+2. Deals are grouped by position. The comment is taken from the entry deal, because exit deals carry broker comments like `[tp 1.2345]`.
+3. A trade is a fully closed position. Its PnL is profit + swap + commission + fee of all its deals. Partially closed positions are counted once they are fully closed.
+4. Open positions add their current profit + swap to the `Open PnL` column of their comment + symbol row (entry commission is only booked once the position is closed).
+5. Positions are aggregated per trade comment + symbol and drawn as a table (`Trade comment`, `Asset`, `#Trades`, `Closed PnL`, `Open PnL`) with a total row.
+
+Since every EA writes its comment input plus the timeframe into the order comment, each EA / entry type / timeframe gets its own row (e.g. `my_crt_strategy_MKT_H4` and `my_crt_strategy_618_H4`). Trades without a comment (e.g. manual) are shown as `(no comment)`.
+
+**Inputs**
+
+| Group | Input | Description |
+|---|---|---|
+| Data | `StartDate` | Only count trades closed from this time on |
+| | `RefreshSeconds` | Refresh interval |
+| Layout | `XOffset`, `YOffset`, `FontName`, `FontSize` | Position and font of the table |
+| | `BgColor`, `BorderColor`, `HeaderColor`, `TextColor`, `ProfitColor`, `LossColor` | Colors |
