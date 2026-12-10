@@ -1440,7 +1440,7 @@ void HandleSignalText(const string rawText, long chatId)
    if(pendingType != -1)
       ParseEntryPrice(up, sigEntry);
 
-   // A stop loss is mandatory: always parse it and reject the signal if absent.
+   // Without an SL in the message, ExecuteSignal falls back to InpSLPoints (or ATR in SL_ATR mode).
    double sigSL = 0.0;
    double sigTPs[];
    ParseTaggedPrice(up, "SL", sigSL);
@@ -1448,11 +1448,9 @@ void HandleSignalText(const string rawText, long chatId)
       ParseTakeProfits(up, sigTPs);
 
    if(sigSL <= 0.0)
-   {
-      Print("No stop loss in signal -> ignored: \"", rawText, "\"");
-      TelegramSend(chatId, "Signal ignored: no stop loss (SL) provided.");
-      return;
-   }
+      Print("No stop loss in signal -> using default stop (",
+            InpSLMode == SL_ATR ? DoubleToString(InpSLAtrMult, 2) + " x ATR" : IntegerToString(InpSLPoints) + " points",
+            "): \"", rawText, "\"");
 
    string tpLog = "";
    for(int k = 0; k < ArraySize(sigTPs); k++)

@@ -126,6 +126,7 @@ double PeriodHigh, PeriodLow;
 bool   PeriodTouchedBelowHtfH;
 bool   PeriodTouchedAboveHtfL;
 datetime LastPeriodTime;
+datetime LastBarTime;
 
 // ── Bearish CRT state machine ──
 //  0=scanning 1=swept 2=confirmed(waiting for limit fills) 3=0.618 reached(fibs frozen) 4=SL hit
@@ -704,6 +705,7 @@ int OnInit()
    PeriodTouchedBelowHtfH = false;
    PeriodTouchedAboveHtfL = false;
    LastPeriodTime         = 0;
+   LastBarTime            = 0;
    BLimitTicket618        = 0;
    BLimitTicket705        = 0;
    BLimitTicket786        = 0;
@@ -744,10 +746,9 @@ void OnTick()
 
    // ── Work on the last CLOSED bar (shift=1) to avoid repainting ──
    // We detect a new bar by comparing bar open times
-   static datetime lastBarTime = 0;
    datetime currentBarTime = iTime(_Symbol, CurrentTF, 0);
-   if(currentBarTime == lastBarTime) return; // same bar, nothing new
-   lastBarTime = currentBarTime;
+   if(currentBarTime == LastBarTime) return; // same bar, nothing new
+   LastBarTime = currentBarTime;
 
    // Now bar[1] is the newly closed bar
    // Current incomplete bar is bar[0]
@@ -757,52 +758,51 @@ void OnTick()
 
    // ── Detect new HTF period ──
    datetime htfBarTime = iTime(_Symbol, HtfTF, 0);
-   bool isNewPeriod    = (htfBarTime != LastPeriodTime);
-
-   if(isNewPeriod)
+   if(htfBarTime != LastPeriodTime)
    {
-      LastPeriodTime = htfBarTime;
-
-      // Reset for the new period
-      PeriodHigh = iHigh(_Symbol, CurrentTF, 1);
-      PeriodLow  = iLow (_Symbol, CurrentTF, 1);
-
-      // Check if first bar already touches HTF levels
-      PeriodTouchedBelowHtfH = (PeriodLow  <= HtfHigh);
-      PeriodTouchedAboveHtfL = (PeriodHigh >= HtfLow);
-
+      LastPeriodTime         = htfBarTime;
+      PeriodHigh             = 0;
+      PeriodLow              = 0;
+      PeriodTouchedBelowHtfH = false;
+      PeriodTouchedAboveHtfL = false;
       ResetBear();
       ResetBull();
-   }
-   else
-   {
-      // Update running period high/low with the newly closed bar
-      double barHigh = iHigh(_Symbol, CurrentTF, 1);
-      double barLow  = iLow (_Symbol, CurrentTF, 1);
-      if(PeriodHigh == 0) PeriodHigh = barHigh;
-      if(PeriodLow  == 0 || PeriodLow > barLow) PeriodLow = barLow;
-      PeriodHigh = MathMax(PeriodHigh, barHigh);
-      PeriodLow  = MathMin(PeriodLow,  barLow);
 
-      if(barLow  <= HtfHigh) PeriodTouchedBelowHtfH = true;
-      if(barHigh >= HtfLow)  PeriodTouchedAboveHtfL = true;
+      // Rebuild state from bars of this period that closed before now (e.g. EA restarted mid-period)
+      // without trading them; bar[1] at a regular period change belongs to the previous period.
+      int first = iBarShift(_Symbol, CurrentTF, htfBarTime, false);
+      for(int s = first; s >= 1; s--)
+         if(iTime(_Symbol, CurrentTF, s) >= htfBarTime)
+            ProcessBar(s, false);
+      return;
    }
 
-   int currentBarIndex = Bars(_Symbol, CurrentTF) - 1; // proxy for bar_index
-   // Use the closed bar's index as reference
-   int closedBarIdx = currentBarIndex - 1;
+   ProcessBar(1, true);
+}
 
-   double barHigh1  = iHigh (_Symbol, CurrentTF, 1);
-   double barLow1   = iLow  (_Symbol, CurrentTF, 1);
-   double barClose1 = iClose(_Symbol, CurrentTF, 1);
+//-------------------------------------------------------------------
+// Run the CRT state machines on a closed bar. live=false only rebuilds state (no orders).
+//-------------------------------------------------------------------
+void ProcessBar(int shift, bool live)
+{
+   double barHigh1  = iHigh (_Symbol, CurrentTF, shift);
+   double barLow1   = iLow  (_Symbol, CurrentTF, shift);
+   double barClose1 = iClose(_Symbol, CurrentTF, shift);
+
+   if(PeriodHigh == 0 || barHigh1 > PeriodHigh) PeriodHigh = barHigh1;
+   if(PeriodLow  == 0 || barLow1  < PeriodLow)  PeriodLow  = barLow1;
+   if(barLow1  <= HtfHigh) PeriodTouchedBelowHtfH = true;
+   if(barHigh1 >= HtfLow)  PeriodTouchedAboveHtfL = true;
+
+   int closedBarIdx = Bars(_Symbol, CurrentTF) - 1 - shift; // proxy for bar_index
 
    //================================================================
    // BEARISH CRT STATE MACHINE
    //================================================================
-   if(AllowShorts && !BPeriodDone)
+   if(AllowShorts)
    {
       //--- State 0: scanning for HTF-High sweep
-      if(BState == 0 && barHigh1 > HtfHigh && PeriodTouchedBelowHtfH)
+      if(BState == 0 && !BPeriodDone && barHigh1 > HtfHigh && PeriodTouchedBelowHtfH)
       {
          BSweepHigh  = barHigh1;
          BSweepClose = barLow1;   // sweep candle low
@@ -825,7 +825,7 @@ void OnTick()
             BShort786 = confirmLow + 0.786 * fibRange;
             BSL       = PeriodHigh + SlBufferPoints * _Point;
 
-            double marketAsk = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+            double marketAsk = live ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : barClose1;
 
             // Validate: entry prices must be above current price and TP below entry
             if(!TrendAllows(false, barClose1))
@@ -838,9 +838,13 @@ void OnTick()
                BConfirmBar = closedBarIdx;
                BState      = 2;
                BPeriodDone = true;
+               BSweepClose = confirmLow; // fib anchor for later updates
+
+               if(!live)
+                  Print("Bear CRT: signal already confirmed earlier this period – not trading it.");
 
                // ── Entry #1: Market sell immediately ──
-               if(UseMarketEntry)
+               else if(UseMarketEntry)
                {
                   double tp1 = marketAsk - (BSL - marketAsk) * TP_R_Market;
                   PlaceMarket(false, BSL, tp1, RiskPct_Market, TradeComment + "_MKT");
@@ -848,7 +852,7 @@ void OnTick()
                }
 
                // ── Entry #2: Sell Limit at 0.618 ──
-               if(UseLimit618)
+               if(live && UseLimit618)
                {
                   double tp2 = BShort618 - (BSL - BShort618) * TP_R_618;
                   BLimitTicket618 = PlaceLimit(false, BShort618, BSL, tp2, RiskPct_618, TradeComment + "_618");
@@ -856,7 +860,7 @@ void OnTick()
                }
 
                // ── Entry #3: Sell Limit at 0.705 ──
-               if(UseLimit705)
+               if(live && UseLimit705)
                {
                   double tp3 = BShort705 - (BSL - BShort705) * TP_R_705;
                   BLimitTicket705 = PlaceLimit(false, BShort705, BSL, tp3, RiskPct_705, TradeComment + "_705");
@@ -864,7 +868,7 @@ void OnTick()
                }
 
                // ── Entry #4: Sell Limit at 0.786 ──
-               if(UseLimit786)
+               if(live && UseLimit786)
                {
                   double tp4 = BShort786 - (BSL - BShort786) * TP_R_786;
                   BLimitTicket786 = PlaceLimit(false, BShort786, BSL, tp4, RiskPct_786, TradeComment + "_786");
@@ -945,10 +949,10 @@ void OnTick()
    //================================================================
    // BULLISH CRT STATE MACHINE
    //================================================================
-   if(AllowLongs && !LPeriodDone)
+   if(AllowLongs)
    {
       //--- State 0: scanning for HTF-Low sweep
-      if(LState == 0 && barLow1 < HtfLow && PeriodTouchedAboveHtfL)
+      if(LState == 0 && !LPeriodDone && barLow1 < HtfLow && PeriodTouchedAboveHtfL)
       {
          LSweepLow   = barLow1;
          LSweepClose = barHigh1;  // sweep candle high
@@ -970,7 +974,7 @@ void OnTick()
             LLong786 = confirmHigh - 0.786 * fibRange;
             LSL      = PeriodLow - SlBufferPoints * _Point;
 
-            double marketBid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+            double marketBid = live ? SymbolInfoDouble(_Symbol, SYMBOL_BID) : barClose1;
 
             if(!TrendAllows(true, barClose1))
             {
@@ -982,9 +986,13 @@ void OnTick()
                LConfirmBar = closedBarIdx;
                LState      = 2;
                LPeriodDone = true;
+               LSweepClose = confirmHigh; // fib anchor for later updates
+
+               if(!live)
+                  Print("Bull CRT: signal already confirmed earlier this period – not trading it.");
 
                // ── Entry #1: Market buy immediately ──
-               if(UseMarketEntry)
+               else if(UseMarketEntry)
                {
                   double tp1 = marketBid + (marketBid - LSL) * TP_R_Market;
                   PlaceMarket(true, LSL, tp1, RiskPct_Market, TradeComment + "_MKT");
@@ -992,7 +1000,7 @@ void OnTick()
                }
 
                // ── Entry #2: Buy Limit at 0.618 ──
-               if(UseLimit618)
+               if(live && UseLimit618)
                {
                   double tp2 = LLong618 + (LLong618 - LSL) * TP_R_618;
                   LLimitTicket618 = PlaceLimit(true, LLong618, LSL, tp2, RiskPct_618, TradeComment + "_618");
@@ -1000,7 +1008,7 @@ void OnTick()
                }
 
                // ── Entry #3: Buy Limit at 0.705 ──
-               if(UseLimit705)
+               if(live && UseLimit705)
                {
                   double tp3 = LLong705 + (LLong705 - LSL) * TP_R_705;
                   LLimitTicket705 = PlaceLimit(true, LLong705, LSL, tp3, RiskPct_705, TradeComment + "_705");
@@ -1008,7 +1016,7 @@ void OnTick()
                }
 
                // ── Entry #4: Buy Limit at 0.786 ──
-               if(UseLimit786)
+               if(live && UseLimit786)
                {
                   double tp4 = LLong786 + (LLong786 - LSL) * TP_R_786;
                   LLimitTicket786 = PlaceLimit(true, LLong786, LSL, tp4, RiskPct_786, TradeComment + "_786");

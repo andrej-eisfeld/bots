@@ -10,6 +10,7 @@ MetaTrader 5 Expert Advisors (EAs).
 | [QT.mt5](QT.mt5) | Quarterly Theory CRT | M15 | CRT sweep of the previous 6-hour session high/low |
 | [PnLDashboard.mq5](PnLDashboard.mq5) | PnL Dashboard | Any | No trading – chart table with the closed and open PnL per trade comment + symbol of all EAs |
 | [DailyKeyZones.mq5](DailyKeyZones.mq5) | Daily EMA Zone Engulfing | Any lower TF (zones from D1) | Engulfing candle inside a daily order block / FVG, in the direction of the daily EMA |
+| [GoldSwingBreakout.mq5](GoldSwingBreakout.mq5) | Gold Swing Breakout | Any (swings from H1, scans on H1 / M15) | XAUUSD only – stop orders just before unbroken H1 swing highs / lows, four independent modules, trailing stop |
 | [TDM.mq5](TDM.mq5) | TD Sequential (XAUUSD) | Any | Entry on a completed TD Sequential buy or sell setup |
 | [TelegramSignal.mq5](TelegramSignal.mq5) | Telegram Signal | Any | Executes BUY / SELL signals posted in a Telegram channel, with control commands |
 | [TT.mq5](TT.mq5) | Turtle Trader | D1 (original rules) | Donchian channel breakout, Turtle System 1 + 2 with N-based sizing |
@@ -246,6 +247,110 @@ The day is split into four 6-hour sessions (in the target timezone, see `InpSess
 | Money management | `InpLotMode` | Fixed lots / risk % of balance |
 | | `InpLots`, `InpRiskPercent` | Fixed lot size / risk per trade |
 | | `InpMagic`, `InpTradeComment` | Magic number / trade comment |
+
+---
+
+## Gold Swing Breakout
+
+[GoldSwingBreakout.mq5](GoldSwingBreakout.mq5) – XAUUSD breakout EA with four independent entry modules (A–D). The input names and texts are German.
+
+**Requirements**
+
+- Gold quoted in USD (base currency `XAU`, profit currency `USD`).
+- Hedging account – every module holds its own positions.
+- Strategy Tester or demo account. A real account is refused unless `AllowRealAccount = true`.
+- Only one instance per account + symbol + `MagicBase` (live only).
+
+All price distances (offset, SL, TP, trailing, spread) are in **USD per ounce**, not in points.
+
+**Modules**
+
+Each module trades with its own magic number (`MagicBase` + 1 … + 4). All modules detect swings on **H1** bars. Only the scan timing differs.
+
+| Module | Scan on new | Max positions + pending orders | Special rules |
+|---|---|---|---|
+| A – Short-term H1 swings | H1 bar | 5 | Profiles (see below), enabled by default |
+| B – Session | M15 bar | 3 | Trading window, double confirmation, cooldown, close at session end |
+| C – Medium H1 swings | M15 bar | 3 | Spread filter `MaxSpreadCD` |
+| D – Large H1 swings | H1 bar | 3 | Spread filter `MaxSpreadCD` |
+
+**Logic**
+
+1. **Swing:** an H1 bar within the last `Lookback` bars is a swing high if its high is above the highs of the `PivotWidth` bars before it and has not been exceeded by any later bar (including the forming one). At least `PivotWidth` closed bars must follow it. Swing lows are mirrored.
+2. **Entry:** buy stop at swing high − `EntryOffset`, sell stop at swing low + `EntryOffset`, i.e. slightly *before* the level. The order must be beyond the current price by at least the broker stop level. Of all valid swings the one closest to price is used (fixed A profiles: the most recent one).
+3. **SL / TP:** `Stop` / `Target` USD from the entry, set on the pending order.
+4. **Order book per module:** one pending stop per side. Module A may add a better-priced stop while one is pending (except tuned profile with `A_OnePendingPerSide`). If both sides are found but only one slot is left, the side closer to price is placed first.
+5. **One entry per swing:** a filled swing is not traded again by the same module. The swing time is stored in the order comment (`GSB:<unix time>`) and restored from the last 45 days of history after a restart.
+6. **Pending expiry:** after `OrderHours`, before the Friday cut-off, and (B) at the session end – set as broker expiration where supported and enforced by the EA.
+7. **Trailing stop:** once a position is `TrailStart` USD in profit, the SL is moved to `TrailDistance` USD behind price, in steps of at least `TrailStep`. If the broker rejects the change or price is inside the stop / freeze level, `VirtualTrailing` keeps the level in the EA and closes at market when it is hit (live: stored in global variables, survives a restart).
+
+**Module A profiles** (`A_Profile`)
+
+| Profile | Swing definition | Long | Short | Used inputs |
+|---|---|---|---|---|
+| `A_CUSTOM` | `A_Lookback`, `A_PivotWidth` on both sides | `A_EntryOffset`, `A_Stop`, `A_Target`, `A_Trail*` (same for both sides) | same | Group *Benutzerdefinierte Swing-Werte* |
+| `A_FIXED_ENTRY` | 50 bars, 10 before / 7 after | offset 2.70, SL 3.00, TP 11.00 | offset 2.40, SL 8.25, TP 20.00 | `A_LongTrail*`, `A_ShortTrail*` |
+| `A_TUNED_ENTRY` (default) | as fixed | as fixed, offset from `A_FixedEntryOffset` if ≥ 0 | SL `A_ShortStopDistance`, offset from `A_FixedEntryOffset` if ≥ 0 | Trailing inputs and group *Optimierter Fixed Entry* |
+
+Fixed profiles (`A_FIXED_ENTRY`, `A_TUNED_ENTRY`):
+
+- No new order on a side while a position on that side is open.
+- Friday cut-off is the earlier of the broker cut-off and 22:00 server time.
+- Pending orders are Good-Till-Cancelled (no lifetime) unless `A_PendingLifetimeHours` > 0 or `A_ServerFridayExpiry` (tuned only).
+- In the tuned profile, the trailing start / distance of both sides are multiplied by `A_TrailStartScale` / `A_TrailDistanceScale`.
+
+**Module B session**
+
+- New orders only between `B_SessionStart` and `B_SessionEnd` (broker time, `HH:MM`) and not within `B_CooldownMinutes` after the last B exit. Outside these times B's pending orders are deleted.
+- Double M15 confirmation: the same swing must be found on two consecutive M15 scans.
+- Open B positions are closed at the session end and at the Friday cut-off.
+
+**Protection**
+
+- **Daily loss limit:** the start balance of the server day is the current balance minus today's closed PnL. If equity falls to `DailyLossPercent` % below it, all pending orders are deleted, no new orders are placed for the rest of the day and, with `CloseOnDailyLoss`, all positions are closed. Live, the lock survives a restart.
+- **Weekend:** no new orders and all pending orders deleted from `FridayBufferMinutes` before the broker's Friday session close (22:00 server time if the broker publishes none) until Monday. Open positions (except B) are kept.
+- **Spread:** C and D skip a scan while the spread is above `MaxSpreadCD`.
+
+**Position sizing** (`*_Size` per module)
+
+| Mode | Lots |
+|---|---|
+| `FIXED_LOT` | `FixedLot` |
+| `LOT_PER_BALANCE` | `FixedLot` × balance / `BalancePerBaseLot` |
+| `PERCENT_RISK` | Risks `RiskPercent` % of equity between entry and SL |
+
+The result is reduced by `LotScale` (25 % / 50 %), rounded down to the volume step and capped at the broker maximum. Orders below the minimum lot are skipped.
+
+**Inputs**
+
+| Group | Input | Description |
+|---|---|---|
+| Betrieb und Positionsgroesse | `AllowRealAccount` | Allow running on a real account |
+| | `MagicBase` | Base magic number; modules use + 1 to + 4 |
+| | `FixedLot`, `RiskPercent`, `BalancePerBaseLot`, `LotScale` | Position sizing (see above) |
+| | `CloseDeviationPoints` | Max slippage for market closes (points) |
+| Handelsschutz | `DailyLossPercent` / `CloseOnDailyLoss` | Daily loss limit in % (0 = off), close positions when reached |
+| | `MaxSpreadCD` | Max spread for modules C and D in USD (0 = off) |
+| | `FridayBufferMinutes` | Stop trading this many minutes before the Friday close |
+| | `VirtualTrailing` | Keep the trailing stop in the EA if the broker rejects it |
+| | `ShowStatus` | Status panel on the chart (live and visual tester) |
+| A – Kurzfristige H1-Swings | `EnableA`, `A_Direction`, `A_Size`, `A_Profile` | Enable, direction, sizing mode, profile |
+| A – Fixed Entry, Trailing-Kalibrierung | `A_LongTrailStart/Distance/Step`, `A_ShortTrailStart/Distance/Step` | Trailing per side [fixed profiles] |
+| A – Optimierter Fixed Entry | `A_OneEntryPerSwing`, `A_OnePendingPerSide` | Trade a swing only once / no stacked stops [tuned] |
+| | `A_FixedEntryOffset` | Entry offset for both sides (−1 = profile values) [tuned] |
+| | `A_PendingLifetimeHours`, `A_ServerFridayExpiry` | Pending lifetime (0 = until filled or Friday), send the Friday expiry to the broker [tuned] |
+| | `A_ShortStopDistance` | Short SL distance [tuned] |
+| | `A_TrailStartScale`, `A_TrailDistanceScale` | Multipliers for the trailing start / distance [tuned] |
+| A – Benutzerdefinierte Swing-Werte | `A_Lookback`, `A_PivotWidth`, `A_EntryOffset`, `A_Stop`, `A_Target`, `A_Trail*`, `A_OrderHours` | Swing and order settings [`A_CUSTOM`] |
+| B – Session mit doppelter M15-Bestaetigung | `EnableB`, `B_Direction`, `B_Size` | Enable, direction, sizing mode |
+| | `B_SessionStart`, `B_SessionEnd`, `B_CooldownMinutes` | Trading window (broker time) and pause after an exit |
+| | `B_Lookback`, `B_PivotWidth`, `B_EntryOffset`, `B_Stop`, `B_Target`, `B_Trail*`, `B_OrderHours` | Swing and order settings |
+| C – Mittlere H1-Swings, Scan auf M15 | `EnableC`, `C_Direction`, `C_Size`, `C_Lookback`, … , `C_OrderHours` | Same as B without session |
+| D – Grosse H1-Swings | `EnableD`, `D_Direction`, `D_Size`, `D_Lookback`, … , `D_OrderHours` | Same as C |
+
+Limits checked on start: `Lookback` ≤ 600, `PivotWidth` 1–40, `OrderHours` 1–120 (fixed A: 0–120).
+
+Order comments are `GSB:<swing time>` (no timeframe suffix). EA closes are commented `GSB Daily loss`, `GSB Session end` or `GSB Virtual trail`. In the tester, `OnTester` returns the net profit as the custom optimization criterion.
 
 ---
 
